@@ -1,0 +1,5 @@
+{
+  "critical": [],
+  "own_threshold": 2,
+  "stale_days": 30
+}
