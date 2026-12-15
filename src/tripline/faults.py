@@ -91,14 +91,21 @@ class LatencySpike(_Windowed):
 class Drift(_Base):
     """Bias that grows linearly after a random onset. Positive bias over-reports.
 
-    `ceiling` saturates the reading at the sensor's range limit, so the drifted
-    value stays plausible and cannot be caught by a simple range check.
+    `ceiling` and `floor` saturate the reading at the sensor's range limits, so
+    the drifted value stays plausible and cannot be caught by a simple range check.
     """
 
-    def __init__(self, rate: float, ceiling: float | None = None, sensor: str = "lidar"):
+    def __init__(
+        self,
+        rate: float,
+        ceiling: float | None = None,
+        sensor: str = "lidar",
+        floor: float | None = None,
+    ):
         super().__init__(sensor)
         self.rate = rate
         self.ceiling = ceiling
+        self.floor = floor
         self._onset = 0.0
 
     def reset(self, rng: random.Random) -> None:
@@ -111,4 +118,6 @@ class Drift(_Base):
         value = reading.value + self.rate * (t - self._onset)
         if self.ceiling is not None:
             value = min(value, self.ceiling)
+        if self.floor is not None:
+            value = max(value, self.floor)
         return Reading(value, reading.stamp, reading.valid)

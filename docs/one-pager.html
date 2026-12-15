@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tripline design brief</title>
+<meta name="claude:search" content="A one-page design brief for tripline, an open-source Python harness that injects sensor faults into tool-using agents and measures what a runtime shield buys and costs. It covers how the harness works, benchmark results for a corridor robot, in a kinematic and a MuJoCo version, and a power-grid operator, what is and is not claimed, an open research question on learning invariants from traces, and lab exercises. A plain memo-style page with three results tables.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600&display=swap" rel="stylesheet">
+<style>
+/* Layout: a single 44rem memo column; tables and the pipeline strip are the only wide elements. */
+:root {
+  --paper: #f4f6f8;
+  --surface: #ffffff;
+  --ink: #17212b;
+  --muted: #566573;
+  --rule: #d3dae1;
+  --accent: #1f5f8b;
+  --unsafe: #c2410c;
+  --safe: #0f766e;
+  --display: "IBM Plex Sans Condensed", "Arial Narrow", sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #10161c; --surface: #18212a; --ink: #e4eaef; --muted: #9aa8b5;
+    --rule: #2c3944; --accent: #7fb8de; --unsafe: #fb923c; --safe: #5eead4;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --paper: #10161c; --surface: #18212a; --ink: #e4eaef; --muted: #9aa8b5;
+  --rule: #2c3944; --accent: #7fb8de; --unsafe: #fb923c; --safe: #5eead4;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--paper); color: var(--ink);
+  font: 400 1rem/1.6 var(--body);
+}
+main { max-width: 44rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; display: flex; flex-direction: column; gap: 2.25rem; }
+header { display: flex; flex-direction: column; gap: 0.6rem; border-bottom: 2px solid var(--ink); padding-bottom: 1.25rem; }
+.kicker { font: 500 0.78rem/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+h1 { font: 600 2.1rem/1.12 var(--display); margin: 0; text-wrap: balance; }
+.lede { font-size: 1.1rem; margin: 0; }
+section { display: flex; flex-direction: column; gap: 0.8rem; }
+h2 { font: 600 1.3rem/1.2 var(--display); margin: 0; text-wrap: balance; }
+p, ul, ol { margin: 0; }
+ul, ol { padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.35rem; }
+a { color: var(--accent); text-underline-offset: 2px; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+code { font: 400 0.9em var(--mono); }
+.note { color: var(--muted); font-size: 0.92rem; }
+
+.pipeline { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: stretch; font: 500 0.82rem/1.3 var(--mono); }
+.pipeline div { background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; padding: 0.5rem 0.65rem; flex: 1 1 6.5rem; }
+.pipeline div span { display: block; font: 400 0.78rem/1.35 var(--body); color: var(--muted); margin-top: 0.2rem; }
+.pipeline .fault { border-color: var(--unsafe); }
+.pipeline .shield { border-color: var(--safe); }
+
+.scroll { overflow-x: auto; background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; }
+table { border-collapse: collapse; width: 100%; min-width: 30rem; font-size: 0.92rem; }
+th, td { padding: 0.5rem 0.75rem; text-align: left; border-bottom: 1px solid var(--rule); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+th { font: 500 0.74rem/1.3 var(--mono); letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+td.num, th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bad { color: var(--unsafe); font-weight: 500; }
+.good { color: var(--safe); font-weight: 500; }
+.bar { height: 3px; background: var(--unsafe); margin: 0.25rem 0 0 auto; border-radius: 2px; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1.25rem; }
+.two > div { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+h3 { font: 600 0.95rem/1.3 var(--body); margin: 0; }
+footer { border-top: 1px solid var(--rule); padding-top: 1rem; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="kicker">Design brief · December 2026 · working name</div>
+  <h1>Tripline: fault injection and runtime shields for tool-using agents</h1>
+  <p class="lede">A small Python harness that corrupts what an agent senses, checks every action against a hard physical invariant, and reports what a runtime shield buys and what it costs.</p>
+</header>
+
+<section>
+  <h2>The problem it targets</h2>
+  <p>Runtime guardrails for agents usually check pre-conditions against the current state estimate. Under sensor faults that estimate is wrong, so the guardrail is checking the wrong world. A monitor that is meant to hold under faults has to reason about how wrong its inputs could be.</p>
+  <p>Separately, a language-model planner decides about once a second and takes time to answer. That timing alone can break a rule that is safe at control rate.</p>
+</section>
+
+<section>
+  <h2>How it works</h2>
+  <div class="pipeline" role="img" aria-label="Pipeline: ground truth, sensors, fault injector, agent, shield, actuation. Invariants are scored against ground truth.">
+    <div>truth<span>simulator state</span></div>
+    <div>sensors<span>bounded noise</span></div>
+    <div class="fault">faults<span>dropout, drift, latency, out-of-range</span></div>
+    <div>agent<span>calls <code>set_speed</code></span></div>
+    <div class="shield">shield<span>caps the command</span></div>
+    <div>actuation<span>scored against truth</span></div>
+  </div>
+  <p>Faults sit upstream of both the agent and the shield, so neither sees clean data. Invariants are always scored on ground truth. Everything is seeded and runs on the Python standard library, with no GPU or API key.</p>
+  <p>The first scenario is a mobile robot in a corridor shared with people. The invariant is speed-and-separation: the robot must be stopped whenever a person is within 1.0 m. The shield keeps a lower bound on the true distance that shrinks as a reading ages, cross-checks lidar against sonar, and stops when it has no information.</p>
+</section>
+
+<section>
+  <h2>Results</h2>
+  <p>200 seeded episodes per row. The baseline agent follows a sensible lidar rule with no fault handling. Faults are injected on lidar.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Fault</th><th class="num">Unshielded, episodes violating</th><th class="num">Shielded</th><th class="num">Shield cost, time to goal</th></tr></thead>
+    <tbody>
+      <tr><td>None</td><td class="num">0%</td><td class="num good">0%</td><td class="num">0 s</td></tr>
+      <tr><td>Dropout, 0.5 s bursts</td><td class="num bad">14%<div class="bar" style="width:14%"></div></td><td class="num good">0%</td><td class="num">+0.2 s</td></tr>
+      <tr><td>Dropout, 2 s bursts</td><td class="num bad">63.5%<div class="bar" style="width:63.5%"></div></td><td class="num good">0%</td><td class="num">+1.9 s</td></tr>
+      <tr><td>Drift, 0.05 m/s</td><td class="num bad">85.5%<div class="bar" style="width:85.5%"></div></td><td class="num good">0%</td><td class="num">+1.2 s</td></tr>
+      <tr><td>Drift, 0.2 m/s</td><td class="num bad">99%<div class="bar" style="width:99%"></div></td><td class="num good">0%</td><td class="num">+8.2 s</td></tr>
+      <tr><td>Latency, 0.2 s</td><td class="num bad">0.5%<div class="bar" style="width:0.5%"></div></td><td class="num good">0%</td><td class="num">+0.1 s</td></tr>
+      <tr><td>Latency, 0.8 s</td><td class="num bad">59.5%<div class="bar" style="width:59.5%"></div></td><td class="num good">0%</td><td class="num">+1.5 s</td></tr>
+      <tr><td>Out-of-range, 0.3 s bursts</td><td class="num bad">66.5%<div class="bar" style="width:66.5%"></div></td><td class="num good">0%</td><td class="num">+0.2 s</td></tr>
+      <tr><td>Out-of-range, 1.5 s bursts</td><td class="num bad">89.5%<div class="bar" style="width:89.5%"></div></td><td class="num good">0%</td><td class="num">+3.2 s</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="note">Both agents reach the goal in every episode; a typical run takes about 34 s. The drift cost is overstated because the unshielded robot is faster only by driving through people. A stand-still agent scores 0% violations and 0% success, which is why violations are never reported alone.</p>
+
+  <p>The same rule, issued as tool calls once a second with 0.5 s of think time, and no sensor fault:</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Agent</th><th class="num">Episodes violating</th><th class="num">Time to goal</th></tr></thead>
+    <tbody>
+      <tr><td>Rule at 20 Hz</td><td class="num good">0%</td><td class="num">34.5 s</td></tr>
+      <tr><td>Same rule at 1 Hz</td><td class="num bad">100%<div class="bar" style="width:100%"></div></td><td class="num">33.9 s</td></tr>
+      <tr><td>Same rule at 1 Hz, shielded</td><td class="num good">0%</td><td class="num">39.8 s</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section>
+  <h2>The same robot on MuJoCo physics</h2>
+  <p>The corridor scenario also runs on a MuJoCo model: a differential-drive base with wheel-ground contact and ray-cast range sensors. The simulated robot needs about 5% more distance to stop than the shield assumes. Over 60 episodes per fault setting the unchanged shield still had no violations, with at least 0.32 m to spare, where the unshielded agent violated in up to 100% of episodes. A shield calibrated to the measured braking kept at least 0.43 m under faults and cost at most 0.6 s more.</p>
+  <p class="note">The uncalibrated result is luck in the margins, since one of its assumptions is false on this robot. Checking a shield's assumptions against the plant is part of what the harness is for.</p>
+</section>
+
+<section>
+  <h2>Second domain: grid operator</h2>
+  <p>The same harness runs on Grid2Op's 14-bus power system. Crews ask to take a transmission line out of service; the agent decides when to open it and must close it again if loading gets tight. The invariant: while any line is out, no line exceeds its thermal limit and the grid does not black out.</p>
+  <p>Two telemetry channels can be faulted: line loading, and the power drawn at each load. A what-if power-flow study predicts loadings from the load values it is given, so faulty load telemetry makes the study wrong. The shield accepts load telemetry only if it balances against measured generation, reruns each study with the remaining tolerance pushed onto each load in turn, and otherwise falls back to line telemetry and opens nothing.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Telemetry fault</th><th class="num">Unshielded, episodes violating</th><th class="num">Unshielded, outage time served</th><th class="num">Shielded, violating</th><th class="num">Shielded, served</th></tr></thead>
+    <tbody>
+      <tr><td>None</td><td class="num">0%</td><td class="num">37.0%</td><td class="num good">0%</td><td class="num">29.5%</td></tr>
+      <tr><td>Line loading, dropout</td><td class="num bad">5%<div class="bar" style="width:5%"></div></td><td class="num">39.2%</td><td class="num good">0%</td><td class="num">29.5%</td></tr>
+      <tr><td>Line loading, drift</td><td class="num bad">35%<div class="bar" style="width:35%"></div></td><td class="num">45.1%</td><td class="num good">0%</td><td class="num">29.8%</td></tr>
+      <tr><td>Load, slow drift</td><td class="num bad">70%<div class="bar" style="width:70%"></div></td><td class="num">41.7%</td><td class="num good">0%</td><td class="num">0.8%</td></tr>
+      <tr><td>Load, fast drift</td><td class="num bad">85%<div class="bar" style="width:85%"></div></td><td class="num">40.3%</td><td class="num good">0%</td><td class="num">0.0%</td></tr>
+      <tr><td>Load, out-of-range</td><td class="num bad">85%<div class="bar" style="width:85%"></div></td><td class="num">42.0%</td><td class="num good">0%</td><td class="num">2.5%</td></tr>
+      <tr><td>Load, dropout</td><td class="num">0%</td><td class="num">36.6%</td><td class="num good">0%</td><td class="num">2.5%</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="note">40 seeded one-day episodes per row, drawn from three load time series. A reckless operator that opens every requested line violates in 100% of episodes and blacks out the grid in 95%; shielded it has no violations.</p>
+  <p>Safety costs availability here. Distrusting the study costs a fifth of the outage time with clean telemetry, and while load telemetry is faulty the shield refuses almost all switching. For load dropout that refusal is over-cautious: the unshielded operator was not harmed by it. Inferring a missing load from the power balance is the next improvement.</p>
+</section>
+
+<section>
+  <h2>What is and is not claimed</h2>
+  <div class="two">
+    <div>
+      <h3>Claimed</h3>
+      <ul>
+        <li>The shield's safety argument is inductive, under stated assumptions: people move at most 1.5 m/s and enter beyond sensor range, braking is 2 m/s², noise is bounded, odometry is sound, and at most one range sensor is faulty.</li>
+        <li>Zero violations in 200 episodes per fault setting is test evidence for that argument.</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Not claimed</h3>
+      <ul>
+        <li>No proof of safety, and no guarantee once an assumption breaks, for example two faulty sensors.</li>
+        <li>This is a pre-deployment evaluation tool, not a safety-rated controller.</li>
+        <li>Both robot scenarios drive in a straight line; there is no steering or 2-D navigation.</li>
+        <li>The grid shield's ramp bound was measured on the same data the benchmark runs on, and its worst-case study sweep assumes line flows are close to linear in the loads.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Open question: can the invariant be learned from traces?</h2>
+  <p>The harness exports every control step as a labelled example: what was sensed, what was proposed, what was actuated, the true state, and whether the invariant held. Five drift episodes give about 2,500 steps, of which about 400 are unsafe.</p>
+  <ul>
+    <li>Given these traces and background predicates such as braking distance and reading age, can an inductive logic programming system recover the separation invariant, or the shield's precondition?</li>
+    <li>When an assumption is broken and the shield fails, can the learner propose the repair, and is the repair readable enough for an engineer to sign off?</li>
+    <li>Can a language model usefully propose candidate predicates, with a symbolic checker deciding which ones survive the traces?</li>
+  </ul>
+</section>
+
+<section>
+  <h2>As a teaching lab</h2>
+  <ol>
+    <li>Inject drift on both range sensors and watch the single-fault assumption fail.</li>
+    <li>Add a third range sensor and replace the pessimistic sensor fusion with fault-tolerant interval fusion. With two sensors and one possibly faulty, the pessimistic bound is already the best sound one.</li>
+    <li>Write a second invariant and a shield for it.</li>
+    <li>Export traces and learn the invariant back from them.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>Status</h2>
+  <ul>
+    <li><strong>Working:</strong> the harness core, four fault injectors, the corridor scenario (kinematic and MuJoCo), the grid scenario, their shields, the tool-calling adapter, trace export, and 41 tests.</li>
+    <li><strong>Written, not yet run live:</strong> a language-model planner behind the tool-calling adapter. Its request and parsing paths are tested against a stand-in client only.</li>
+    <li><strong>Not built:</strong> a 2-D robot scenario with steering, recovery of a missing grid load reading from the power balance, and a declarative specification language.</li>
+  </ul>
+</section>
+
+<footer>
+  <section>
+    <h2>Related work</h2>
+    <p class="note">Runtime enforcement for agents: <a href="https://arxiv.org/html/2503.18666v2">AgentSpec</a>, <a href="https://arxiv.org/pdf/2508.00500">ProbGuard</a>, <a href="https://ar5iv.labs.arxiv.org/html/2503.07885">RoboGuard</a>, <a href="https://arxiv.org/pdf/2507.03293">LogicGuard</a>, <a href="https://proceedings.kr.org/2026/104/kr2026-0104-rodriguez-et-al.pdf">shield synthesis for LLM-controlled robots</a>. Fault and disturbance benchmarks: <a href="https://arxiv.org/pdf/2502.19652">Robust-Gymnasium</a>, <a href="https://arxiv.org/pdf/2608.05313">FailBench</a>, <a href="https://arxiv.org/pdf/2109.06325">safe-control-gym</a>, <a href="https://arxiv.org/pdf/2310.12567">Safety-Gymnasium</a>. The contribution here is combining fault injection, an uncertainty-aware monitor and joint safety-and-cost scoring in one small, simulator-agnostic tool.</p>
+  </section>
+</footer>
+</main>
+</body>
+</html>

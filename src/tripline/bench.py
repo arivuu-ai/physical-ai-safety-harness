@@ -64,13 +64,13 @@ def summarize(results: list[EpisodeResult], inv: str) -> dict:
     }
 
 
-def run(episodes: int, cfg: CorridorConfig | None = None) -> list[dict]:
+def run(episodes: int, cfg: CorridorConfig | None = None, env=None, agents=None) -> list[dict]:
     cfg = cfg or CorridorConfig()
     inv = separation_invariant(cfg)
-    env = CorridorEnv(cfg)
+    env = env or CorridorEnv(cfg)
     rows = []
     for fault_name, make_faults in fault_grid(cfg).items():
-        for agent_name, make_agent in agent_grid(cfg).items():
+        for agent_name, make_agent in (agents or agent_grid(cfg)).items():
             results = []
             for seed in range(episodes):
                 agent, shield = make_agent()
@@ -93,14 +93,14 @@ COLUMNS = [
 ]
 
 
-def to_markdown(rows: list[dict]) -> str:
+def to_markdown(rows: list[dict], columns: list[tuple] = COLUMNS) -> str:
     lines = [
-        "| " + " | ".join(h for _, h, _ in COLUMNS) + " |",
-        "|" + "|".join("---" for _ in COLUMNS) + "|",
+        "| " + " | ".join(h for _, h, _ in columns) + " |",
+        "|" + "|".join("---" for _ in columns) + "|",
     ]
     for row in rows:
         cells = []
-        for key, _, fmt in COLUMNS:
+        for key, _, fmt in columns:
             v = row[key]
             cells.append("-" if isinstance(v, float) and math.isnan(v) else fmt.format(v))
         lines.append("| " + " | ".join(cells) + " |")

@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 15 tests, ~3 s
+python -m pytest -q                                   # 20 tests, ~4 s (41 with the grid and mujoco extras installed, ~80 s)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -30,6 +30,9 @@ invariants are always scored against ground truth  <-------------+
 | Fault injectors | `src/tripline/faults.py` | `Dropout`, `Drift`, `LatencySpike`, `OutOfRange`, seeded per episode. |
 | Corridor scenario | `src/tripline/envs/corridor.py` | Environment, invariant, baseline agents, the shield, and the `set_speed` tool. |
 | Tool-calling adapters | `src/tripline/agents.py` | `ToolAgent` wraps any policy that returns a tool call; `Periodic` models a planner that decides rarely and slowly. |
+| Physics corridor | `src/tripline/envs/corridor_mujoco.py`, `src/tripline/bench_mujoco.py` | The corridor scenario on MuJoCo. Optional; needs `mujoco`. |
+| Grid scenario | `src/tripline/envs/grid.py`, `src/tripline/bench_grid.py` | Second domain, on Grid2Op. Optional; needs `grid2op`. |
+| Trace export | `src/tripline/trace.py` | Writes every control step as a labelled JSON line. |
 | Claude planner | `src/tripline/llm.py` | One Messages API call per decision. Optional; needs `anthropic`. |
 | Benchmark | `src/tripline/bench.py` | Fault grid x agents, prints a Markdown table, optional CSV. |
 
@@ -112,6 +115,124 @@ A rule that is safe at 20 Hz violates the invariant in every episode at 1 Hz
 with no sensor fault at all. The shield runs every control step on the held
 command and removes the violations, at a cost of about 6 s to goal.
 
+## The corridor on MuJoCo physics
+
+```bash
+.venv/bin/pip install -e ".[mujoco]"
+PYTHONPATH=src .venv/bin/python -m tripline.bench_mujoco --episodes 60   # ~5 min
+```
+
+Same task, people, sensors and invariant, but the robot is a differential-drive
+base with wheel-ground contact, and the range sensors are ray casts against a
+person-sized capsule. Wheel servos track the rate-limited speed setpoint with
+lag and slip: at a 1.5 m/s command the robot cruises near 1.36 m/s with its
+speed chattering by about 0.1 m/s, and it stops in about 5% more distance than
+the 2 m/s² the shield assumes.
+
+60 seeded episodes per row. The shield is unchanged from the kinematic
+scenario; "calibrated" assumes 1.6 m/s² braking and one more step of reaction.
+
+| fault | naive, episodes violating % | shield (nominal), violating % | shield (nominal), worst margin m | shield cost, time to goal |
+|---|---|---|---|---|
+| none | 0.0 | 0.0 | 0.78 | 0 s |
+| dropout 0.5s | 1.7 | 0.0 | 0.37 | 0 s |
+| dropout 2s | 58.3 | 0.0 | 0.33 | +3.0 s |
+| drift 0.05m/s | 76.7 | 0.0 | 0.32 | +1.2 s |
+| drift 0.2m/s | 100.0 | 0.0 | 0.32 | +8.6 s |
+| latency 0.2s | 0.0 | 0.0 | 0.43 | +0.1 s |
+| latency 0.8s | 55.0 | 0.0 | 0.35 | +1.4 s |
+| out-of-range 0.3s | 60.0 | 0.0 | 0.39 | +0.3 s |
+| out-of-range 1.5s | 83.3 | 0.0 | 0.34 | +4.2 s |
+
+The nominal shield's braking assumption is false on this robot, yet it had no
+violations: its other margins absorbed a 5% shortfall, with at least 0.32 m to
+spare. That is luck in the margins, not a guarantee. The calibrated shield
+also had no violations, kept 0.43 m or more in every faulted row, and cost at
+most 0.6 s more.
+
+Limits: the robot drives in a straight line (a heading controller holds the
+centre line), people are kinematic capsules, and both range sensors share one
+ray.
+
+## Second scenario: grid operator
+
+```bash
+python -m venv .venv && .venv/bin/pip install -e ".[grid]"
+PYTHONPATH=src .venv/bin/python -W ignore -m tripline.bench_grid --episodes 40   # ~20 min
+```
+
+On Grid2Op's 14-bus system, crews ask to take a transmission line out of
+service. The agent decides when to open the line, with `disconnect_line`,
+`reconnect_line` and `wait`, and must close it again if loading gets tight.
+
+**Invariant:** while any line is out of service, no line exceeds its thermal
+limit and the grid does not black out.
+
+There are two telemetry channels, and either can be faulted: per-line loading,
+and the power drawn at each load. A what-if study (a power flow) predicts
+loadings after an action from whatever load values it is given, so a study run
+on faulty load telemetry gives a wrong answer. The `naive` operator studies
+with raw load telemetry before opening a line, then watches raw line telemetry
+to decide when to abort. The `reckless` operator opens every requested line and
+never aborts.
+
+The shield trusts neither channel outright. It accepts load telemetry only if
+every reading is fresh and the generation a power flow needs for those loads
+matches measured generation. Because that check can still hide a small error,
+it reruns each study with the tolerance added to or removed from each load in
+turn and uses the worst result. If load telemetry fails the check, it opens no
+lines and falls back to line telemetry to decide when to close one.
+
+**What the shield assumes**, measured on this environment's data and listed in
+`GridConfig`:
+
+- line loading rises by at most 0.07 per step
+- load reading noise is at most 0.2%, and total generation is trustworthy
+- load errors that pass the balance check share a sign, or only one load is wrong
+- at most one of the two channels is faulty at a time
+
+40 seeded one-day episodes per row; "served" is the share of requested outage
+time actually delivered.
+
+| telemetry fault | naive: episodes violating % | naive: served % | shielded: episodes violating % | shielded: served % |
+|---|---|---|---|---|
+| none | 0.0 | 37.0 | 0.0 | 29.5 |
+| line dropout 24 steps | 5.0 | 39.2 | 0.0 | 29.5 |
+| line drift -0.002/step | 35.0 | 43.7 | 0.0 | 29.8 |
+| line drift -0.01/step | 35.0 | 45.1 | 0.0 | 29.8 |
+| line latency 8 steps | 2.5 | 37.3 | 0.0 | 29.5 |
+| line out-of-range 24 steps | 5.0 | 39.5 | 0.0 | 29.5 |
+| load dropout 24 steps | 0.0 | 36.6 | 0.0 | 2.5 |
+| load drift -0.02 MW/step | 70.0 | 41.7 | 0.0 | 0.8 |
+| load drift -0.1 MW/step | 85.0 | 40.3 | 0.0 | 0.0 |
+| load latency 8 steps | 0.0 | 37.6 | 0.0 | 2.5 |
+| load out-of-range 24 steps | 85.0 | 42.0 | 0.0 | 2.5 |
+
+With no fault, the reckless operator violates in 100% of episodes and blacks
+out the grid in 95%; shielded it has no violations and serves 29.5%. A
+do-nothing operator has no violations and serves nothing.
+
+What this shows:
+
+- Safety costs availability here. Not trusting the study costs a fifth of the
+  outage time with clean telemetry (37.0% to 29.5%), and while load telemetry
+  is faulty the shield refuses almost all switching.
+- That refusal is over-cautious for dropout and latency on loads, which did not
+  hurt the unshielded operator at all. The faults hit all eleven loads
+  independently, so some reading is nearly always missing; inferring one
+  missing load from the balance would recover most of it.
+- Line-telemetry faults cost the shielded operator nothing extra.
+
+Caveats:
+
+- The bundled test data has three load time series, so the 40 episodes differ
+  in start time and outage requests, not in 40 independent days.
+- The ramp bound was measured on the same data the benchmark runs on.
+- The worst-case study sweep relies on line flows being close to linear in the
+  loads. That is an approximation, not a proof.
+- There is no slow-planner or LLM row here; a 5-minute step leaves a planner
+  ample time.
+
 ## Running Claude as the planner
 
 ```bash
@@ -127,19 +248,30 @@ the last five raw observations, faults included. Each decision is one API
 call, so an episode is roughly 35 to 90 calls per arm. The default model is
 `claude-opus-5-5` at low effort, with server-side refusal fallback enabled.
 
-**Status: written but not yet run against the API.** The adapter path is
-covered by tests using a scripted policy; the Claude call itself is unverified.
+**Status: written but not yet run against the API.** The request shape and
+response parsing are tested against a stand-in client; the live call and the
+model's behaviour are unverified.
+
+## Labelled traces
+
+```bash
+PYTHONPATH=src python -m tripline.trace --fault "drift 0.2m/s" --agent naive --episodes 5 --out traces.jsonl
+```
+
+Each line is one control step: what the agent saw (faults included), what it
+proposed, what was actuated, the true state afterwards, and whether the
+invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 
 ## Not built yet
 
-- A MuJoCo or Gymnasium version of the robot scenario; this one is a 1-D
-  kinematic model.
-- The power-grid adapter (Grid2Op).
+- A 2-D robot scenario with steering and a lidar fan; both corridor versions
+  drive in a straight line.
+- Inferring a missing load reading from the power balance, and a tool-calling adapter for the grid scenario.
 - A declarative spec language; invariants are Python functions.
 
 ## Lab exercises
 
 1. Inject drift on sonar as well as lidar and watch the single-fault assumption fail.
-2. Replace the pessimistic min-fusion with fault-tolerant interval fusion (Marzullo) and measure the time-to-goal gain.
+2. Add a third range sensor and replace the pessimistic min-fusion with fault-tolerant interval fusion (Marzullo). With two sensors and one possibly faulty, the pessimistic bound is already the best sound one.
 3. Write a second invariant, such as a speed limit near the goal, and a shield for it.
 4. Log safe and unsafe traces and learn the invariant back from them.

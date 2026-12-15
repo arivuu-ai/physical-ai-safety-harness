@@ -73,6 +73,7 @@ class EpisodeResult:
     interventions: int = 0
     violations: dict[str, int] = field(default_factory=dict)
     min_margin: dict[str, float] = field(default_factory=dict)
+    info: dict[str, Any] = field(default_factory=dict)  # scenario-specific metrics from env.info()
 
     @property
     def violated(self) -> bool:
@@ -96,6 +97,7 @@ def run_episode(
     faults: Iterable[Fault] = (),
     shield: Shield | None = None,
     max_steps: int = 100_000,
+    record: Callable[[dict], None] | None = None,
 ) -> EpisodeResult:
     invariants = list(invariants)
     faults = list(faults)
@@ -128,13 +130,30 @@ def run_episode(
         obs, done = env.step(action)
         result.steps += 1
 
+        margins = {}
         for inv in invariants:
-            m = inv.margin(env.state)
+            m = margins[inv.name] = inv.margin(env.state)
             if m < 0:
                 result.violations[inv.name] += 1
             if m < result.min_margin[inv.name]:
                 result.min_margin[inv.name] = m
 
+        if record is not None:
+            record(
+                {
+                    "seed": seed,
+                    "step": result.steps,
+                    "seen": seen,  # what the agent and shield saw, faults included
+                    "proposed": proposed,
+                    "action": action,
+                    "state": env.state,  # ground truth after the action
+                    "margins": margins,
+                    "violated": any(m < 0 for m in margins.values()),
+                }
+            )
+
     result.duration = obs["t"]
     result.success = env.succeeded()
+    if hasattr(env, "info"):
+        result.info = dict(env.info())
     return result

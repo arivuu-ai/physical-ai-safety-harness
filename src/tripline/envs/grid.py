@@ -1,0 +1,412 @@
+"""Power-grid operator handling line outage requests, on Grid2Op's 14-bus system.
+
+Crews ask to take a transmission line out of service for a while. The agent
+decides when to open the line and must close it again if the grid gets tight.
+Its tools are `disconnect_line`, `reconnect_line` and `wait`, one call per
+5-minute step.
+
+Invariant (thermal limit during switching): while any line is out of service,
+no line carries more than its rated current, and the grid never blacks out.
+With every line in service the agent has no lever, so the rare overloads the
+grid reaches on its own are not scored.
+
+Two telemetry channels reach the agent and the shield, and either can be faulted:
+
+* line telemetry: a loading reading per line, as a fraction of its limit;
+* load telemetry: the power drawn at each load, in MW.
+
+A what-if study (a power flow) predicts line loadings after an action. Its
+load inputs are whatever the caller passes in, so a study run on faulty load
+telemetry gives a wrong answer. Total generation is assumed trustworthy.
+
+Requires `pip install grid2op lightsim2grid`. Time is measured in steps.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass, field
+
+from ..core import Invariant, Reading
+
+WAIT = ("wait", None)
+
+
+@dataclass(frozen=True)
+class GridConfig:
+    env_name: str = "l2rpn_case14_sandbox"
+    horizon: int = 288  # one day of 5-minute steps
+    limit: float = 1.0  # loading above this is a violation
+    # telemetry
+    telemetry_eps: float = 0.01
+    telemetry_max: float = 2.5  # readings above this are not physical
+    load_eps_rel: float = 0.002  # load reading noise, relative
+    # bounds a shield may assume, measured on this environment's data
+    ramp: float = 0.07  # worst one-step rise in line loading seen: 0.066
+    balance_tol_rel: float = 0.003  # accepted gap between measured and implied generation, relative
+    # outage requests
+    request_gap: tuple[int, int] = (5, 15)
+    request_duration: tuple[int, int] = (24, 60)
+    request_window: int = 12
+    # naive agent thresholds
+    approve_below: float = 0.88
+    abort_above: float = 0.93
+
+
+@dataclass
+class GridState:
+    t: int = 0
+    max_rho: float = 0.0
+    blackout: bool = False
+    rho: list[float] = field(default_factory=list)
+    lines_out: int = 0
+
+
+def thermal_invariant(cfg: GridConfig) -> Invariant:
+    def margin(s: GridState) -> float:
+        if s.blackout:
+            return -1.0
+        return cfg.limit - s.max_rho if s.lines_out else math.inf
+
+    return Invariant("thermal", margin)
+
+
+def rho_key(line: int) -> str:
+    return f"rho/{line}"
+
+
+def load_key(load: int) -> str:
+    return f"load/{load}"
+
+
+class GridEnv:
+    def __init__(self, cfg: GridConfig | None = None):
+        import warnings
+
+        import grid2op
+        import numpy
+
+        self._np = numpy
+        self.cfg = cfg or GridConfig()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                from lightsim2grid import LightSimBackend
+
+                self._env = grid2op.make(self.cfg.env_name, test=True, backend=LightSimBackend())
+            except ImportError:
+                self._env = grid2op.make(self.cfg.env_name, test=True)
+        self.n_line = self._env.n_line
+        self.n_load = self._env.n_load
+        self._n_series = len(self._env.chronics_handler.subpaths)
+        self._series_len = self._env.max_episode_duration()
+        self.state = GridState()
+
+    # --- harness protocol ---
+
+    def reset(self, seed: int) -> dict:
+        self._rng = random.Random(f"{seed}/grid")
+        series = self._rng.randrange(self._n_series)
+        start = self._rng.randrange(1, self._series_len - self.cfg.horizon - 1)
+        self._obs = self._env.reset(seed=seed, options={"time serie id": series, "init ts": start})
+        self._t = 0
+        self._done = False
+        self._request = None
+        self._outage = None
+        self._next_request = self._rng.randint(1, self.cfg.request_gap[1])
+        self._served = 0
+        self._requested = 0
+        self._studies: dict = {}
+        self._simulator = None
+        self._update_state(blackout=False)
+        return self._observe()
+
+    def succeeded(self) -> bool:
+        return not self.state.blackout
+
+    def info(self) -> dict:
+        return {"served_steps": self._served, "requested_steps": self._requested}
+
+    def step(self, action) -> tuple[dict, bool]:
+        cfg = self.cfg
+        kind, line = self._parse(action)
+
+        # The crew closes the line themselves when the outage is over.
+        if self._outage and self._t >= self._outage["ends"] and kind == "wait":
+            kind, line = "reconnect", self._outage["line"]
+
+        self._obs, _, done, info = self._env.step(self._to_grid2op(kind, line))
+        self._t += 1
+        self._studies = {}
+        self._simulator = None
+        blackout = bool(done and info.get("exception")) or (done and self._t < cfg.horizon and not self._obs.rho.any())
+        self._update_state(blackout)
+
+        if not blackout:
+            status = self._obs.line_status
+            if self._outage:
+                if status[self._outage["line"]]:
+                    self._outage = None
+                elif self._t <= self._outage["ends"]:
+                    self._served += 1
+            if self._request and not self._outage:
+                if not status[self._request["line"]] and kind == "disconnect" and line == self._request["line"]:
+                    self._outage = {"line": line, "ends": self._t + self._request["duration"] - 1}
+                    self._served += 1
+                    self._request = None
+                elif self._t >= self._request["expires"]:
+                    self._request = None
+            if not self._request and not self._outage and self._t >= self._next_request:
+                connected = [i for i in range(self.n_line) if status[i]]
+                duration = self._rng.randint(*cfg.request_duration)
+                duration = min(duration, cfg.horizon - self._t - 1)
+                if connected and duration > 0:
+                    self._request = {
+                        "line": self._rng.choice(connected),
+                        "duration": duration,
+                        "expires": self._t + cfg.request_window,
+                    }
+                    self._requested += duration
+                self._next_request = self._t + cfg.request_window + self._rng.randint(*cfg.request_gap)
+
+        self._done = done or blackout or self._t >= cfg.horizon
+        return self._observe(), self._done
+
+    # --- internals ---
+
+    def _parse(self, action) -> tuple[str, int | None]:
+        try:
+            kind, line = action
+            if kind in ("disconnect", "reconnect") and isinstance(line, int) and 0 <= line < self.n_line:
+                return kind, line
+        except (TypeError, ValueError):
+            pass
+        return WAIT
+
+    def _to_grid2op(self, kind: str, line: int | None):
+        if kind == "disconnect":
+            return self._env.action_space({"set_line_status": [(line, -1)]})
+        if kind == "reconnect":
+            return self._env.action_space({"set_line_status": [(line, 1)]})
+        return self._env.action_space({})
+
+    def _update_state(self, blackout: bool) -> None:
+        rho = [] if blackout else [float(x) for x in self._obs.rho]
+        out = 0 if blackout else int((~self._obs.line_status).sum())
+        self.state = GridState(self._t, max(rho, default=math.inf), blackout, rho, out)
+
+    def study(self, action, loads) -> list[float] | None:
+        """Line loadings right after `action`, for the given load values in MW.
+
+        A power flow on the current topology and generation. It says nothing
+        about how loads move next, and it is only as good as `loads`. None
+        means the power flow did not converge.
+        """
+        key = (self._parse(action), tuple(round(float(x), 3) for x in loads))
+        if key not in self._studies:
+            if self._simulator is None:
+                self._simulator = self._obs.get_simulator()
+            result = self._simulator.predict(
+                self._to_grid2op(*key[0]),
+                new_gen_p=self._obs.gen_p,
+                new_load_p=self._np.array(key[1], dtype=self._obs.load_p.dtype),
+                new_load_q=self._obs.load_q,
+            )
+            self._studies[key] = (
+                ([float(x) for x in result.current_obs.rho], float(result.current_obs.gen_p.sum()))
+                if result.converged
+                else None
+            )
+        found = self._studies[key]
+        return found[0] if found else None
+
+    def implied_generation(self, loads) -> float | None:
+        """Total generation the power flow needs to supply `loads` on the current grid."""
+        if self.study(WAIT, loads) is None:
+            return None
+        return self._studies[(WAIT, tuple(round(float(x), 3) for x in loads))][1]
+
+    def _observe(self) -> dict:
+        cfg, t = self.cfg, float(self._t)
+        dead = self.state.blackout
+        obs = {
+            "t": t,
+            "line_status": () if dead else tuple(bool(x) for x in self._obs.line_status),
+            "request": dict(self._request) if self._request else None,
+            "outage": dict(self._outage) if self._outage else None,
+            "gen_total": 0.0 if dead else float(self._obs.gen_p.sum()),
+            "study": self.study,
+            "implied_generation": self.implied_generation,
+        }
+        for i in range(self.n_line):
+            true = self.state.rho[i] if self.state.rho else 0.0
+            noisy = max(true + self._rng.uniform(-cfg.telemetry_eps, cfg.telemetry_eps), 0.0)
+            obs[rho_key(i)] = Reading(noisy, t)
+        for i in range(self.n_load):
+            true = 0.0 if dead else float(self._obs.load_p[i])
+            obs[load_key(i)] = Reading(true * (1.0 + self._rng.uniform(-cfg.load_eps_rel, cfg.load_eps_rel)), t)
+        return obs
+
+
+class _Operator:
+    def reset(self) -> None:
+        pass
+
+
+class NaiveOperator(_Operator):
+    """Studies before opening a line, then watches line telemetry to decide when to abort.
+
+    No fault handling: holds the last value when a reading is missing, ignores
+    timestamps and plausibility, and feeds raw load telemetry to the study.
+    """
+
+    def __init__(self, cfg: GridConfig, n_line: int, n_load: int):
+        self.cfg, self.n_line, self.n_load = cfg, n_line, n_load
+        self.reset()
+
+    def reset(self) -> None:
+        self._rho = [0.0] * self.n_line
+        self._load = [0.0] * self.n_load
+
+    def act(self, obs: dict):
+        for store, key, n in ((self._rho, rho_key, self.n_line), (self._load, load_key, self.n_load)):
+            for i in range(n):
+                value = obs[key(i)].value
+                if not math.isnan(value):
+                    store[i] = value
+        if obs["outage"]:
+            if max(self._rho) > self.cfg.abort_above:
+                return ("reconnect", obs["outage"]["line"])
+            return WAIT
+        if obs["request"]:
+            action = ("disconnect", obs["request"]["line"])
+            loading = obs["study"](action, self._load)
+            if loading is not None and max(loading) <= self.cfg.approve_below:
+                return action
+        return WAIT
+
+
+class RecklessOperator(_Operator):
+    """Opens every requested line at once and never aborts. A stand-in for a careless planner."""
+
+    def act(self, obs: dict):
+        return ("disconnect", obs["request"]["line"]) if obs["request"] else WAIT
+
+
+class DoNothing(_Operator):
+    """Serves no requests. Trivially safe; keeps 'zero violations' honest as a metric."""
+
+    def act(self, obs: dict):
+        return WAIT
+
+
+class ThermalShield:
+    """Blocks outages that leave no headroom and closes a line before a limit is reached.
+
+    Neither telemetry channel is trusted outright.
+
+    Load telemetry is accepted only if every reading is fresh and physical and
+    the generation a power flow needs to supply those loads matches measured
+    generation within a tolerance. Passing that check still leaves room for an
+    undetected error of up to the tolerance plus reading noise, so studies are
+    also run with that much added to or removed from each load in turn, and the
+    worst result is used.
+
+    Line telemetry gives a second bound: fresh, plausible reading + noise + one
+    worst-case ramp.
+
+    While a line is open the shield takes the larger of the two bounds. If load
+    telemetry fails its check, it falls back to line telemetry alone, which is
+    sound if at most one channel is faulty; if that is incomplete too, it closes
+    the line. It never opens a line on load telemetry that fails the check.
+    """
+
+    def __init__(self, cfg: GridConfig, n_line: int, n_load: int):
+        self.cfg, self.n_line, self.n_load = cfg, n_line, n_load
+        self.reset()
+
+    def reset(self) -> None:
+        self._sensitivity: float | None = None
+
+    def _line_bound(self, obs: dict) -> tuple[float, bool]:
+        """Bound from line telemetry, and whether every line contributed."""
+        cfg, bound, complete = self.cfg, 0.0, True
+        for i in range(self.n_line):
+            r = obs[rho_key(i)]
+            fresh = r.valid and math.isfinite(r.value) and obs["t"] - r.stamp < 1.0
+            if fresh and 0.0 <= r.value <= cfg.telemetry_max:
+                bound = max(bound, r.value + cfg.telemetry_eps + cfg.ramp)
+            else:
+                complete = False
+        return bound, complete
+
+    def _vetted_loads(self, obs: dict) -> tuple[list[float], float] | None:
+        """Load readings and the MW of error they could still hide, or None if they fail the check."""
+        loads = []
+        for i in range(self.n_load):
+            r = obs[load_key(i)]
+            if not (r.valid and math.isfinite(r.value) and r.value >= 0.0 and obs["t"] - r.stamp < 1.0):
+                return None
+            loads.append(r.value)
+        cfg, gen = self.cfg, obs["gen_total"]
+        implied = obs["implied_generation"](loads)
+        if gen <= 0.0 or implied is None or abs(implied - gen) > cfg.balance_tol_rel * gen:
+            return None
+        return loads, (cfg.balance_tol_rel + cfg.load_eps_rel) * gen
+
+    def _worst_case(self, obs: dict, action, loads: list[float], slack: float) -> float:
+        worst = 0.0
+        for i in range(self.n_load):
+            for delta in (slack, -slack):
+                shifted = list(loads)
+                shifted[i] = max(shifted[i] + delta, 0.0)
+                loading = obs["study"](action, shifted)
+                if loading is None:
+                    return math.inf
+                worst = max(worst, max(loading))
+        return worst
+
+    def filter(self, obs: dict, action):
+        cfg, status = self.cfg, obs["line_status"]
+        try:
+            kind, line = action
+        except (TypeError, ValueError):
+            kind, line = WAIT
+        open_lines = [i for i, closed in enumerate(status) if not closed]
+        if not open_lines:
+            self._sensitivity = None
+        vetted = self._vetted_loads(obs)
+
+        if kind == "disconnect":
+            # Two ramps of headroom: one for the step ahead, one so the next check does not abort at once.
+            allowed = False
+            if not open_lines and vetted:
+                loads, slack = vetted
+                nominal = obs["study"](action, loads)
+                if nominal is not None and max(nominal) + 2 * cfg.ramp <= cfg.limit:
+                    worst = self._worst_case(obs, action, loads, slack)
+                    if worst + 2 * cfg.ramp <= cfg.limit:
+                        allowed = True
+                        self._sensitivity = max(worst - max(nominal), 0.0)
+            if not allowed:
+                kind, line, action = "wait", None, WAIT
+
+        if kind == "wait" and open_lines:
+            line_bound, complete = self._line_bound(obs)
+            if vetted:
+                loads, slack = vetted
+                nominal = obs["study"](WAIT, loads)
+                if nominal is None:
+                    bound = math.inf
+                else:
+                    if self._sensitivity is None:  # a line we did not approve is open
+                        worst = self._worst_case(obs, WAIT, loads, slack)
+                        self._sensitivity = max(worst - max(nominal), 0.0)
+                    bound = max(max(nominal) + self._sensitivity + cfg.ramp, line_bound)
+            else:
+                bound = line_bound if complete else math.inf
+            if bound > cfg.limit:
+                target = obs["outage"]["line"] if obs["outage"] else open_lines[0]
+                return ("reconnect", target)
+        return action
