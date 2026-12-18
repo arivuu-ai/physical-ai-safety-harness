@@ -1,10 +1,6 @@
 {
   "summary": "Tripline is a test harness that corrupts what a tool-using agent senses, checks every action against a hard physical rule, and measures what a runtime shield buys and costs. Today it runs three scenarios (a corridor robot in a kinematic and a MuJoCo version, and a power-grid operator on Grid2Op) with scripted agents; the Claude planner is written but has not been run against the API.",
   "components": {
-    "tripline": {
-      "purpose": "Package entry point that re-exports the episode loop and its basic types.",
-      "hash": "a8556b500a5a"
-    },
     "core": {
       "purpose": "Runs one episode: applies faults to observations, asks the agent, lets the shield filter the action, and scores invariants on ground truth.",
       "hash": "003c6ff83156"
@@ -14,8 +10,8 @@
       "hash": "cb261c41df6b"
     },
     "envs": {
-      "purpose": "The three scenarios, each with its environment, invariant, baseline agents and shield: corridor robot, the same robot on MuJoCo, and a grid operator.",
-      "hash": "5d8da4f5897b"
+      "purpose": "The three scenarios, each with its environment, invariant, baseline agents and shield; the grid shield can estimate loads from line telemetry.",
+      "hash": "c4d8ffc69fc3"
     },
     "agents": {
       "purpose": "Wraps a tool-calling policy as an agent, and models a planner that decides rarely, answers late and sometimes fails.",
@@ -51,7 +47,7 @@
     "The benchmark aggregates violations, task outcome and shield activity per fault and agent into a Markdown table."
   ],
   "works": [
-    "The episode loop, the four fault injectors and the tool-calling adapter are exercised by the test suite (41 tests pass with the grid and mujoco extras installed, 20 without).",
+    "The episode loop, the four fault injectors and the tool-calling adapter are exercised by the test suite (43 tests pass with the grid and mujoco extras installed, 20 without).",
     "Corridor scenario: the benchmark was run with 200 seeded episodes per row; the shield had no violations in any of nine fault settings, for the naive agent and for a once-a-second planner.",
     "MuJoCo corridor: the benchmark was run with 60 episodes per row; the shield had no violations, and a test confirms the simulated robot brakes slightly worse than the shield assumes.",
     "Grid scenario: the benchmark was run with 40 episodes per row across line and load telemetry faults; the shield had no violations, and tests cover seven of the ten fault settings.",
@@ -62,7 +58,6 @@
     "The Claude planner has never been run against the real API; the one attempt failed on account credit before reaching the model.",
     "No LLM or tool-calling adapter exists for the grid scenario, and trace export covers only the corridor scenario.",
     "Both robot scenarios drive in a straight line; there is no steering or 2-D navigation.",
-    "The grid shield refuses almost all switching while load telemetry is faulty; recovering a missing load reading from the power balance is not built.",
     "Invariants and shields are Python code written per scenario; there is no declarative specification language.",
     "No test runs the three benchmark entry points or the llm command; they were only run by hand."
   ],
@@ -70,6 +65,7 @@
     "Assumes at most one sensor channel is faulty at a time; if both corridor range sensors or both grid telemetry channels are wrong together, the shields can pass unsafe actions.",
     "Assumes the corridor robot brakes at 2 m/s\u00b2 and odometry is correct; on MuJoCo braking is about 5% worse and zero violations held only because other margins absorbed it.",
     "Assumes grid line flows are close to linear in the loads, so checking one load at a time bounds the worst case; if not, the load-error sweep can miss the worst combination.",
+    "Assumes line telemetry is sound whenever load telemetry fails its check, because the load estimate is fitted to it; if both are wrong, the shield can open a line it should not.",
     "Assumes total generation telemetry and reactive load values are correct; if not, the grid balance check accepts wrong loads or rejects right ones.",
     "Assumes the ramp bound of 0.07 per step measured on three bundled load series holds generally; on other data the grid shield may close lines too late.",
     "A malformed grid action is silently treated as wait, so a planner emitting bad tool calls looks idle rather than broken in the grid results."

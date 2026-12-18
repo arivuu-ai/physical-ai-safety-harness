@@ -91,3 +91,25 @@ def test_grid_episodes_are_deterministic(env):
     a = episode(env, NaiveOperator(CFG, env.n_line, env.n_load), 4, make(), shielded=True)
     b = episode(env, NaiveOperator(CFG, env.n_line, env.n_load), 4, make(), shielded=True)
     assert a == b
+
+
+def test_shield_estimates_loads_from_line_telemetry_when_load_telemetry_is_gone(env):
+    from tripline.envs.grid import WAIT
+
+    obs = env.reset(1)
+    shield = ThermalShield(CFG, env.n_line, env.n_load)
+    assert shield._estimated_loads(obs) is None  # nothing trusted to start from yet
+    shield.filter(obs, WAIT)
+    for _ in range(30):
+        obs, _ = env.step(WAIT)
+    estimated = shield._estimated_loads(obs)
+    assert estimated is not None
+    true = [float(x) for x in env._obs.load_p]
+    assert max(abs(a - b) for a, b in zip(estimated[0], true)) < 4.0  # MW
+
+
+def test_shield_still_serves_outages_when_load_telemetry_is_faulty(env):
+    make = fault_grid(CFG, env.n_line, env.n_load)["load out-of-range 24 steps"]
+    results = [episode(env, NaiveOperator(CFG, env.n_line, env.n_load), s, make(), shielded=True) for s in SEEDS]
+    assert not any(r.violated for r in results)
+    assert sum(r.info["served_steps"] for r in results) > 0.1 * sum(r.info["requested_steps"] for r in results)

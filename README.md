@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 20 tests, ~4 s (41 with the grid and mujoco extras installed, ~80 s)
+python -m pytest -q                                   # 20 tests, ~4 s (43 with the grid and mujoco extras installed, ~2.5 min)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -180,8 +180,14 @@ The shield trusts neither channel outright. It accepts load telemetry only if
 every reading is fresh and the generation a power flow needs for those loads
 matches measured generation. Because that check can still hide a small error,
 it reruns each study with the tolerance added to or removed from each load in
-turn and uses the worst result. If load telemetry fails the check, it opens no
-lines and falls back to line telemetry to decide when to close one.
+turn and uses the worst result.
+
+If load telemetry fails the check, the shield estimates the loads instead. It
+fits them to line telemetry and measured generation through the power flow,
+starting from the last loads it trusted. It uses the estimate only if it
+reproduces every line reading to within noise, and it adds the largest error
+that noise could hide before allowing a line to open. With a line already open
+it relies on line telemetry alone to decide when to close it.
 
 **What the shield assumes**, measured on this environment's data and listed in
 `GridConfig`:
@@ -189,7 +195,8 @@ lines and falls back to line telemetry to decide when to close one.
 - line loading rises by at most 0.07 per step
 - load reading noise is at most 0.2%, and total generation is trustworthy
 - load errors that pass the balance check share a sign, or only one load is wrong
-- at most one of the two channels is faulty at a time
+- at most one of the two channels is faulty at a time; the load estimate depends on this
+- line flows are close to linear in the loads over the size of the errors considered
 
 40 seeded one-day episodes per row; "served" is the share of requested outage
 time actually delivered.
@@ -202,11 +209,11 @@ time actually delivered.
 | line drift -0.01/step | 35.0 | 45.1 | 0.0 | 29.8 |
 | line latency 8 steps | 2.5 | 37.3 | 0.0 | 29.5 |
 | line out-of-range 24 steps | 5.0 | 39.5 | 0.0 | 29.5 |
-| load dropout 24 steps | 0.0 | 36.6 | 0.0 | 2.5 |
-| load drift -0.02 MW/step | 70.0 | 41.7 | 0.0 | 0.8 |
-| load drift -0.1 MW/step | 85.0 | 40.3 | 0.0 | 0.0 |
-| load latency 8 steps | 0.0 | 37.6 | 0.0 | 2.5 |
-| load out-of-range 24 steps | 85.0 | 42.0 | 0.0 | 2.5 |
+| load dropout 24 steps | 0.0 | 36.6 | 0.0 | 29.8 |
+| load drift -0.02 MW/step | 70.0 | 41.7 | 0.0 | 29.7 |
+| load drift -0.1 MW/step | 85.0 | 40.3 | 0.0 | 28.6 |
+| load latency 8 steps | 0.0 | 37.6 | 0.0 | 29.8 |
+| load out-of-range 24 steps | 85.0 | 42.0 | 0.0 | 30.2 |
 
 With no fault, the reckless operator violates in 100% of episodes and blacks
 out the grid in 95%; shielded it has no violations and serves 29.5%. A
@@ -215,13 +222,12 @@ do-nothing operator has no violations and serves nothing.
 What this shows:
 
 - Safety costs availability here. Not trusting the study costs a fifth of the
-  outage time with clean telemetry (37.0% to 29.5%), and while load telemetry
-  is faulty the shield refuses almost all switching.
-- That refusal is over-cautious for dropout and latency on loads, which did not
-  hurt the unshielded operator at all. The faults hit all eleven loads
-  independently, so some reading is nearly always missing; inferring one
-  missing load from the balance would recover most of it.
-- Line-telemetry faults cost the shielded operator nothing extra.
+  outage time with clean telemetry (37.0% to 29.5%).
+- Faults on either channel cost the shielded operator almost nothing extra:
+  28.6% to 30.2% served under load faults. Without the load estimate the same
+  shield served 0.0% to 2.5% there, because it refused almost all switching.
+- The estimate spends some headroom: the smallest margin under load faults is
+  0.04, against 0.06 with clean telemetry.
 
 Caveats:
 
@@ -266,7 +272,7 @@ invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 
 - A 2-D robot scenario with steering and a lidar fan; both corridor versions
   drive in a straight line.
-- Inferring a missing load reading from the power balance, and a tool-calling adapter for the grid scenario.
+- A tool-calling adapter for the grid scenario.
 - A declarative spec language; invariants are Python functions.
 
 ## Lab exercises

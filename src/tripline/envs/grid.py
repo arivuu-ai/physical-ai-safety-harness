@@ -45,6 +45,10 @@ class GridConfig:
     # bounds a shield may assume, measured on this environment's data
     ramp: float = 0.07  # worst one-step rise in line loading seen: 0.066
     balance_tol_rel: float = 0.003  # accepted gap between measured and implied generation, relative
+    # load estimation from line telemetry, used when load telemetry fails its check
+    estimate_iters: int = 8
+    estimate_step_mw: float = 0.5  # load change used to measure how line loadings respond
+    estimate_fit: float = 1.5  # worst accepted mismatch, in units of the measurement noise bound
     # outage requests
     request_gap: tuple[int, int] = (5, 15)
     request_duration: tuple[int, int] = (24, 60)
@@ -319,15 +323,26 @@ class ThermalShield:
     While a line is open the shield takes the larger of the two bounds. If load
     telemetry fails its check, it falls back to line telemetry alone, which is
     sound if at most one channel is faulty; if that is incomplete too, it closes
-    the line. It never opens a line on load telemetry that fails the check.
+    the line.
+
+    It never opens a line on load telemetry that fails the check. Instead it
+    estimates the loads from line telemetry and measured generation (a
+    least-squares fit through the power flow, started from the last loads it
+    trusted), accepts the estimate only if it reproduces every line reading to
+    within noise, and widens the study result by the error the line noise could
+    hide in that estimate. This also relies on at most one channel being faulty.
     """
 
     def __init__(self, cfg: GridConfig, n_line: int, n_load: int):
+        import numpy
+
+        self._np = numpy
         self.cfg, self.n_line, self.n_load = cfg, n_line, n_load
         self.reset()
 
     def reset(self) -> None:
         self._sensitivity: float | None = None
+        self._starts: dict[str, tuple[list[float], float]] = {}  # trusted loads and the generation then
 
     def _line_bound(self, obs: dict) -> tuple[float, bool]:
         """Bound from line telemetry, and whether every line contributed."""
@@ -355,6 +370,74 @@ class ThermalShield:
             return None
         return loads, (cfg.balance_tol_rel + cfg.load_eps_rel) * gen
 
+    def _response(self, obs: dict, action, loads: list[float]):
+        """Line loadings after `action`, and how each responds to a change in each load."""
+        np, step = self._np, self.cfg.estimate_step_mw
+        base = obs["study"](action, loads)
+        if base is None:
+            return None
+        base = np.array(base)
+        response = np.empty((self.n_line, self.n_load))
+        for i in range(self.n_load):
+            shifted = list(loads)
+            shifted[i] += step
+            moved = obs["study"](action, shifted)
+            if moved is None:
+                return None
+            response[:, i] = (np.array(moved) - base) / step
+        return base, response
+
+    def _estimated_loads(self, obs: dict):
+        """Loads fitted to line telemetry and measured generation, or None.
+
+        Returns the loads and a matrix that maps measurement errors, in units of
+        their noise bounds, to the load errors they would cause.
+        """
+        cfg, np = self.cfg, self._np
+        measured = []
+        for i in range(self.n_line):
+            r = obs[rho_key(i)]
+            fresh = r.valid and math.isfinite(r.value) and obs["t"] - r.stamp < 1.0
+            if not (fresh and 0.0 <= r.value <= cfg.telemetry_max):
+                return None
+            measured.append(r.value)
+        measured, gen = np.array(measured), obs["gen_total"]
+        if gen <= 0.0:
+            return None
+        gen_noise = cfg.balance_tol_rel * gen
+        balance_row = np.ones((1, self.n_load)) / gen_noise
+        for name in ("estimate", "vetted"):
+            if name not in self._starts:
+                continue
+            start, start_gen = self._starts[name]
+            x = np.array(start) * gen / start_gen
+            for _ in range(cfg.estimate_iters):
+                found = self._response(obs, WAIT, [float(v) for v in x])
+                implied = obs["implied_generation"]([float(v) for v in x])
+                if found is None or implied is None:
+                    break
+                base, response = found
+                a = np.vstack([response / cfg.telemetry_eps, balance_row])
+                miss = np.concatenate([(measured - base) / cfg.telemetry_eps, [(gen - implied) / gen_noise]])
+                step = np.linalg.lstsq(a, miss, rcond=None)[0]
+                if np.abs(step).max() < 0.05:  # MW: the fit has settled
+                    if np.abs(miss).max() > cfg.estimate_fit:
+                        break
+                    loads = [float(v) for v in x]
+                    self._starts["estimate"] = (loads, gen)
+                    return loads, np.linalg.pinv(a)
+                x = np.maximum(x + step, 0.0)
+        return None
+
+    def _worst_case_estimated(self, obs: dict, action, loads: list[float], error_map) -> float:
+        """Highest loading after `action` if every measurement were off by its full noise bound."""
+        found = self._response(obs, action, loads)
+        if found is None:
+            return math.inf
+        base, response = found
+        hidden = self._np.abs(response @ error_map).sum(axis=1)
+        return float((base + hidden).max())
+
     def _worst_case(self, obs: dict, action, loads: list[float], slack: float) -> float:
         worst = 0.0
         for i in range(self.n_load):
@@ -377,6 +460,8 @@ class ThermalShield:
         if not open_lines:
             self._sensitivity = None
         vetted = self._vetted_loads(obs)
+        if vetted:
+            self._starts["vetted"] = (vetted[0], obs["gen_total"])
 
         if kind == "disconnect":
             # Two ramps of headroom: one for the step ahead, one so the next check does not abort at once.
@@ -389,6 +474,11 @@ class ThermalShield:
                     if worst + 2 * cfg.ramp <= cfg.limit:
                         allowed = True
                         self._sensitivity = max(worst - max(nominal), 0.0)
+            elif not open_lines:
+                estimated = self._estimated_loads(obs)
+                if estimated:
+                    worst = self._worst_case_estimated(obs, action, *estimated)
+                    allowed = worst + 2 * cfg.ramp <= cfg.limit
             if not allowed:
                 kind, line, action = "wait", None, WAIT
 
