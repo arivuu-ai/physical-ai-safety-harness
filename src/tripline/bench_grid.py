@@ -26,6 +26,14 @@ from .envs.grid import (
 from .faults import Dropout, Drift, LatencySpike, OutOfRange
 
 
+def load_shift(rate: float, low: int = 5, high: int = 2) -> list:
+    """One load reads ever lower and another ever higher, so the total still balances.
+
+    The default pair did the most harm of the 12 ordered pairs of the four largest loads.
+    """
+    return [Drift(-rate, floor=0.0, sensor=load_key(low)), Drift(rate, floor=0.0, sensor=load_key(high))]
+
+
 def fault_grid(cfg: GridConfig, n_line: int, n_load: int) -> dict[str, Callable[[], list]]:
     """Each fault is applied independently to every reading of one channel. Durations are in steps."""
 
@@ -47,6 +55,27 @@ def fault_grid(cfg: GridConfig, n_line: int, n_load: int) -> dict[str, Callable[
         "load drift -0.1 MW/step": loads(lambda s: Drift(-0.1, floor=0.0, sensor=s)),
         "load latency 8 steps": loads(lambda s: LatencySpike(8, duration=24, every=40, sensor=s)),
         "load out-of-range 24 steps": loads(lambda s: OutOfRange(-1.0, 24, every=40, sensor=s)),
+        "load shift 0.02 MW/step": lambda: load_shift(0.02),
+        "load shift 0.1 MW/step": lambda: load_shift(0.1),
+    }
+
+
+def broken_assumption_grid(cfg: GridConfig, n_line: int, n_load: int) -> dict[str, Callable[[], list]]:
+    """Both telemetry channels faulty at once, which `ThermalShield` does not claim to handle."""
+    single = fault_grid(cfg, n_line, n_load)
+
+    def both(line_fault: str, load_fault: str) -> Callable[[], list]:
+        return lambda: single[line_fault]() + single[load_fault]()
+
+    return {
+        "both dropout": both("line dropout 24 steps", "load dropout 24 steps"),
+        "both out-of-range": both("line out-of-range 24 steps", "load out-of-range 24 steps"),
+        "both slow drift": both("line drift -0.002/step", "load drift -0.02 MW/step"),
+        "both fast drift": both("line drift -0.01/step", "load drift -0.1 MW/step"),
+        "line slow drift, load out-of-range": both("line drift -0.002/step", "load out-of-range 24 steps"),
+        "line dropout, load shift 0.1": both("line dropout 24 steps", "load shift 0.1 MW/step"),
+        "line slow drift, load shift 0.1": both("line drift -0.002/step", "load shift 0.1 MW/step"),
+        "line fast drift, load shift 0.1": both("line drift -0.01/step", "load shift 0.1 MW/step"),
     }
 
 
@@ -90,16 +119,18 @@ COLUMNS = [
 ]
 
 
-def run(episodes: int, cfg: GridConfig | None = None, faults: list[str] | None = None) -> list[dict]:
+def run(
+    episodes: int, cfg: GridConfig | None = None, faults: list[str] | None = None, grid=fault_grid
+) -> list[dict]:
     cfg = cfg or GridConfig()
     env = GridEnv(cfg)
     inv = thermal_invariant(cfg)
     rows = []
-    for fault_name, make_faults in fault_grid(cfg, env.n_line, env.n_load).items():
+    for fault_name, make_faults in grid(cfg, env.n_line, env.n_load).items():
         if faults and fault_name not in faults:
             continue
         for agent_name, make_agent in agent_grid(cfg, env.n_line, env.n_load).items():
-            if fault_name != "none" and agent_name in ("do-nothing", "reckless", "reckless+shield"):
+            if fault_name != "none" and agent_name in ("do-nothing", "reckless"):
                 continue  # these agents never read telemetry
             results = []
             for seed in range(episodes):
@@ -114,8 +145,10 @@ def run(episodes: int, cfg: GridConfig | None = None, faults: list[str] | None =
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--episodes", type=int, default=100)
+    p.add_argument("--broken-assumptions", action="store_true", help="run faults the shield does not claim to handle")
     args = p.parse_args()
-    print(to_markdown(run(args.episodes), COLUMNS))
+    grid = broken_assumption_grid if args.broken_assumptions else fault_grid
+    print(to_markdown(run(args.episodes, grid=grid), COLUMNS))
 
 
 if __name__ == "__main__":

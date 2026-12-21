@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 20 tests, ~4 s (43 with the grid and mujoco extras installed, ~2.5 min)
+python -m pytest -q                                   # 20 tests, ~4 s (47 with the grid and mujoco extras installed, ~3 min)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -182,20 +182,27 @@ matches measured generation. Because that check can still hide a small error,
 it reruns each study with the tolerance added to or removed from each load in
 turn and uses the worst result.
 
-If load telemetry fails the check, the shield estimates the loads instead. It
-fits them to line telemetry and measured generation through the power flow,
-starting from the last loads it trusted. It uses the estimate only if it
-reproduces every line reading to within noise, and it adds the largest error
-that noise could hide before allowing a line to open. With a line already open
-it relies on line telemetry alone to decide when to close it.
+The balance check cannot see load errors that cancel out, so before opening a
+line the shield also estimates the loads from the other channel. It fits them
+to line telemetry and measured generation through the power flow, starting from
+loads that passed the check, and adds the largest error line noise could hide.
+The line opens only if the study is safe for the load readings and for the
+estimate. One of the two can be set aside:
+
+- the load readings, if they fail the check
+- the estimate, if line readings are missing or no set of loads reproduces
+  them, because then line telemetry is the faulty channel
+
+If both would be set aside, or the fit does not settle, the line stays closed.
+With a line already open, the shield relies on line telemetry, plus the study
+when load telemetry passes its check, to decide when to close it.
 
 **What the shield assumes**, measured on this environment's data and listed in
 `GridConfig`:
 
 - line loading rises by at most 0.07 per step
 - load reading noise is at most 0.2%, and total generation is trustworthy
-- load errors that pass the balance check share a sign, or only one load is wrong
-- at most one of the two channels is faulty at a time; the load estimate depends on this
+- at most one of the two channels is faulty at a time
 - line flows are close to linear in the loads over the size of the errors considered
 
 40 seeded one-day episodes per row; "served" is the share of requested outage
@@ -203,31 +210,68 @@ time actually delivered.
 
 | telemetry fault | naive: episodes violating % | naive: served % | shielded: episodes violating % | shielded: served % |
 |---|---|---|---|---|
-| none | 0.0 | 37.0 | 0.0 | 29.5 |
+| none | 0.0 | 37.0 | 0.0 | 29.8 |
 | line dropout 24 steps | 5.0 | 39.2 | 0.0 | 29.5 |
 | line drift -0.002/step | 35.0 | 43.7 | 0.0 | 29.8 |
 | line drift -0.01/step | 35.0 | 45.1 | 0.0 | 29.8 |
 | line latency 8 steps | 2.5 | 37.3 | 0.0 | 29.5 |
 | line out-of-range 24 steps | 5.0 | 39.5 | 0.0 | 29.5 |
 | load dropout 24 steps | 0.0 | 36.6 | 0.0 | 29.8 |
-| load drift -0.02 MW/step | 70.0 | 41.7 | 0.0 | 29.7 |
+| load drift -0.02 MW/step | 70.0 | 41.7 | 0.0 | 29.8 |
 | load drift -0.1 MW/step | 85.0 | 40.3 | 0.0 | 28.6 |
 | load latency 8 steps | 0.0 | 37.6 | 0.0 | 29.8 |
 | load out-of-range 24 steps | 85.0 | 42.0 | 0.0 | 30.2 |
+| load shift 0.02 MW/step | 0.0 | 38.7 | 0.0 | 30.1 |
+| load shift 0.1 MW/step | 17.5 | 41.1 | 0.0 | 29.1 |
 
 With no fault, the reckless operator violates in 100% of episodes and blacks
-out the grid in 95%; shielded it has no violations and serves 29.5%. A
+out the grid in 95%. Behind the shield it has no violations in any row of the
+table and serves 29.1% to 30.1%, so the shield alone is doing the protecting. A
 do-nothing operator has no violations and serves nothing.
 
 What this shows:
 
 - Safety costs availability here. Not trusting the study costs a fifth of the
-  outage time with clean telemetry (37.0% to 29.5%).
+  outage time with clean telemetry (37.0% to 29.8%).
 - Faults on either channel cost the shielded operator almost nothing extra:
-  28.6% to 30.2% served under load faults. Without the load estimate the same
-  shield served 0.0% to 2.5% there, because it refused almost all switching.
+  28.6% to 30.2% served. An earlier version, without the load estimate,
+  served 0.0% to 2.5% under load faults because it refused almost all
+  switching.
+- "Load shift" is a load error that the balance check cannot see: load 5 reads
+  ever lower and load 2 ever higher, so the total still matches generation.
+  Before the shield cross-checked line telemetry, it violated in 2.5% to 7.5%
+  of episodes for 3 of the 12 ordered pairs of the four largest loads. With
+  the cross-check, all 12 have no violations.
 - The estimate spends some headroom: the smallest margin under load faults is
   0.04, against 0.06 with clean telemetry.
+- In about 35 of 6,600 estimates under load shifts, the fit wrongly blamed
+  line telemetry and the shield used the load readings alone. None led to a
+  violation here, but a larger search might find one.
+
+### When both channels are faulty
+
+The shield's argument needs at most one faulty channel.
+`python -m tripline.bench_grid --broken-assumptions` breaks that on purpose:
+
+| telemetry fault | naive: episodes violating % | naive: served % | shielded: episodes violating % | shielded: served % |
+|---|---|---|---|---|
+| both dropout | 7.5 | 38.4 | 0.0 | 0.2 |
+| both out-of-range | 82.5 | 46.0 | 0.0 | 0.2 |
+| both slow drift | 90.0 | 61.3 | 0.0 | 2.3 |
+| both fast drift | 97.5 | 63.5 | 0.0 | 0.0 |
+| line slow drift, load out-of-range | 97.5 | 57.8 | 0.0 | 3.6 |
+| line dropout, load shift 0.1 | 25.0 | 44.6 | 10.0 | 35.6 |
+| line slow drift, load shift 0.1 | 55.0 | 53.4 | 30.0 | 38.5 |
+| line fast drift, load shift 0.1 | 55.0 | 54.2 | 30.0 | 38.5 |
+
+- Most combinations fail safe: the two channels contradict each other, the
+  shield cannot tell which one to believe, and it refuses almost all switching
+  (0.0% to 3.6% served).
+- It fails unsafe when line telemetry is lost or drifting and load telemetry
+  carries a load shift: violations in 10% to 30% of episodes, and blackouts in
+  25% with line drift. Nothing left on the grid can contradict the wrong loads.
+- These rows are the shield's measured limit, not a bug to tune away: with both
+  channels wrong, the information to catch the error is not in the telemetry.
 
 Caveats:
 

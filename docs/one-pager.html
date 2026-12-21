@@ -146,23 +146,25 @@ footer { border-top: 1px solid var(--rule); padding-top: 1rem; }
 <section>
   <h2>Second domain: grid operator</h2>
   <p>The same harness runs on Grid2Op's 14-bus power system. Crews ask to take a transmission line out of service; the agent decides when to open it and must close it again if loading gets tight. The invariant: while any line is out, no line exceeds its thermal limit and the grid does not black out.</p>
-  <p>Two telemetry channels can be faulted: line loading, and the power drawn at each load. A what-if power-flow study predicts loadings from the load values it is given, so faulty load telemetry makes the study wrong. The shield accepts load telemetry only if it balances against measured generation, and reruns each study with the remaining tolerance pushed onto each load in turn. If that check fails, it estimates the loads from line telemetry and measured generation, and opens a line only if the estimate reproduces every line reading and the worst case still leaves headroom.</p>
+  <p>Two telemetry channels can be faulted: line loading, and the power drawn at each load. A what-if power-flow study predicts loadings from the load values it is given, so faulty load telemetry makes the study wrong. The shield accepts load telemetry only if it balances against measured generation, and reruns each study with the remaining tolerance pushed onto each load in turn. It also estimates the loads from line telemetry and measured generation, and opens a line only if both the load readings and that estimate say it is safe. It sets one aside only when it shows itself faulty: load readings that fail the balance check, or line readings that are missing or fit no possible loads.</p>
   <div class="scroll">
   <table>
     <thead><tr><th>Telemetry fault</th><th class="num">Unshielded, episodes violating</th><th class="num">Unshielded, outage time served</th><th class="num">Shielded, violating</th><th class="num">Shielded, served</th></tr></thead>
     <tbody>
-      <tr><td>None</td><td class="num">0%</td><td class="num">37.0%</td><td class="num good">0%</td><td class="num">29.5%</td></tr>
+      <tr><td>None</td><td class="num">0%</td><td class="num">37.0%</td><td class="num good">0%</td><td class="num">29.8%</td></tr>
       <tr><td>Line loading, dropout</td><td class="num bad">5%<div class="bar" style="width:5%"></div></td><td class="num">39.2%</td><td class="num good">0%</td><td class="num">29.5%</td></tr>
       <tr><td>Line loading, drift</td><td class="num bad">35%<div class="bar" style="width:35%"></div></td><td class="num">45.1%</td><td class="num good">0%</td><td class="num">29.8%</td></tr>
       <tr><td>Load, slow drift</td><td class="num bad">70%<div class="bar" style="width:70%"></div></td><td class="num">41.7%</td><td class="num good">0%</td><td class="num">29.7%</td></tr>
       <tr><td>Load, fast drift</td><td class="num bad">85%<div class="bar" style="width:85%"></div></td><td class="num">40.3%</td><td class="num good">0%</td><td class="num">28.6%</td></tr>
       <tr><td>Load, out-of-range</td><td class="num bad">85%<div class="bar" style="width:85%"></div></td><td class="num">42.0%</td><td class="num good">0%</td><td class="num">30.2%</td></tr>
       <tr><td>Load, dropout</td><td class="num">0%</td><td class="num">36.6%</td><td class="num good">0%</td><td class="num">29.8%</td></tr>
+      <tr><td>Load shift (errors that cancel out)</td><td class="num bad">17.5%<div class="bar" style="width:17.5%"></div></td><td class="num">41.1%</td><td class="num good">0%</td><td class="num">29.1%</td></tr>
     </tbody>
   </table>
   </div>
-  <p class="note">40 seeded one-day episodes per row, drawn from three load time series. A reckless operator that opens every requested line violates in 100% of episodes and blacks out the grid in 95%; shielded it has no violations.</p>
-  <p>Safety costs availability here. Distrusting the study costs a fifth of the outage time with clean telemetry. Faulty load telemetry costs almost nothing more, because the shield estimates the loads from the other channel; before that was added it served at most 2.5% of outage time under load faults. The estimate is sound only while line telemetry is, so both channels failing together is not covered.</p>
+  <p class="note">40 seeded one-day episodes per row, drawn from three load time series. A reckless operator that opens every requested line violates in 100% of episodes and blacks out the grid in 95%; behind the shield it has no violations in any of these rows.</p>
+  <p>Safety costs availability here. Distrusting the study costs a fifth of the outage time with clean telemetry. A fault on either channel costs almost nothing more, because the shield checks each channel against the other; before the load estimate was added it served at most 2.5% of outage time under load faults. The load shift row was found by searching for faults the balance check cannot see: an earlier version of the shield violated on it, which is why the cross-check exists.</p>
+  <p>With both channels faulty, outside what the shield claims, most combinations fail safe: the channels contradict each other and the shield refuses almost all switching. Losing or drifting line telemetry while loads carry a hidden shift fails unsafe, with violations in 10% to 30% of episodes. With both channels wrong, the information needed to catch the error is not in the telemetry.</p>
 </section>
 
 <section>
@@ -171,7 +173,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1rem; }
     <div>
       <h3>Claimed</h3>
       <ul>
-        <li>The shield's safety argument is inductive, under stated assumptions: people move at most 1.5 m/s and enter beyond sensor range, braking is 2 m/s², noise is bounded, odometry is sound, and at most one range sensor is faulty.</li>
+        <li>The shield's safety argument is inductive, under stated assumptions: people move at most 1.5 m/s and enter beyond sensor range, braking is 2 m/s², noise is bounded, odometry is sound, and at most one range sensor is faulty. The grid shield likewise assumes at most one faulty telemetry channel.</li>
         <li>Zero violations in 200 episodes per fault setting is test evidence for that argument.</li>
       </ul>
     </div>
@@ -210,7 +212,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1rem; }
 <section>
   <h2>Status</h2>
   <ul>
-    <li><strong>Working:</strong> the harness core, four fault injectors, the corridor scenario (kinematic and MuJoCo), the grid scenario, their shields, the tool-calling adapter, trace export, and 43 tests.</li>
+    <li><strong>Working:</strong> the harness core, four fault injectors, the corridor scenario (kinematic and MuJoCo), the grid scenario, their shields, the tool-calling adapter, trace export, and 47 tests.</li>
     <li><strong>Written, not yet run live:</strong> a language-model planner behind the tool-calling adapter. Its request and parsing paths are tested against a stand-in client only.</li>
     <li><strong>Not built:</strong> a 2-D robot scenario with steering and a declarative specification language.</li>
   </ul>

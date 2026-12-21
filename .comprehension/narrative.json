@@ -10,8 +10,8 @@
       "hash": "cb261c41df6b"
     },
     "envs": {
-      "purpose": "The three scenarios, each with its environment, invariant, baseline agents and shield; the grid shield can estimate loads from line telemetry.",
-      "hash": "c4d8ffc69fc3"
+      "purpose": "The three scenarios, each with its environment, invariant, baseline agents and shield; the grid shield cross-checks load readings against line telemetry before opening a line.",
+      "hash": "bba1676a38ef"
     },
     "agents": {
       "purpose": "Wraps a tool-calling policy as an agent, and models a planner that decides rarely, answers late and sometimes fails.",
@@ -26,8 +26,8 @@
       "hash": "9b93cc89c0ca"
     },
     "bench_grid": {
-      "purpose": "Runs line and load telemetry faults across grid operators and prints violations, blackouts and outage time served.",
-      "hash": "06de29acd1cd"
+      "purpose": "Runs telemetry faults on one or both channels across grid operators and prints violations, blackouts and outage time served.",
+      "hash": "a275a7afab5f"
     },
     "bench_mujoco": {
       "purpose": "Runs the corridor fault grid on MuJoCo physics, comparing a nominal shield with one calibrated to measured braking.",
@@ -47,10 +47,10 @@
     "The benchmark aggregates violations, task outcome and shield activity per fault and agent into a Markdown table."
   ],
   "works": [
-    "The episode loop, the four fault injectors and the tool-calling adapter are exercised by the test suite (43 tests pass with the grid and mujoco extras installed, 20 without).",
+    "The episode loop, the four fault injectors and the tool-calling adapter are exercised by the test suite (47 tests pass with the grid and mujoco extras installed, 20 without).",
     "Corridor scenario: the benchmark was run with 200 seeded episodes per row; the shield had no violations in any of nine fault settings, for the naive agent and for a once-a-second planner.",
     "MuJoCo corridor: the benchmark was run with 60 episodes per row; the shield had no violations, and a test confirms the simulated robot brakes slightly worse than the shield assumes.",
-    "Grid scenario: the benchmark was run with 40 episodes per row across line and load telemetry faults; the shield had no violations, and tests cover seven of the ten fault settings.",
+    "Grid scenario: the benchmark was run with 40 episodes per row; the shield had no violations under any single-channel fault, including load errors that cancel out, and violated in 10% to 30% of episodes only when both channels were faulty.",
     "Trace export was run and is tested to produce strict JSON whose unsafe labels match the episode's violation count.",
     "The Claude planner's request shape and response parsing are tested against a stand-in client."
   ],
@@ -65,7 +65,7 @@
     "Assumes at most one sensor channel is faulty at a time; if both corridor range sensors or both grid telemetry channels are wrong together, the shields can pass unsafe actions.",
     "Assumes the corridor robot brakes at 2 m/s\u00b2 and odometry is correct; on MuJoCo braking is about 5% worse and zero violations held only because other margins absorbed it.",
     "Assumes grid line flows are close to linear in the loads, so checking one load at a time bounds the worst case; if not, the load-error sweep can miss the worst combination.",
-    "Assumes line telemetry is sound whenever load telemetry fails its check, because the load estimate is fitted to it; if both are wrong, the shield can open a line it should not.",
+    "Assumes at most one grid telemetry channel is faulty; when line telemetry is lost or drifting and loads carry an error that balances, the benchmark shows 10% to 30% of episodes violating.",
     "Assumes total generation telemetry and reactive load values are correct; if not, the grid balance check accepts wrong loads or rejects right ones.",
     "Assumes the ramp bound of 0.07 per step measured on three bundled load series holds generally; on other data the grid shield may close lines too late.",
     "A malformed grid action is silently treated as wait, so a planner emitting bad tool calls looks idle rather than broken in the grid results."

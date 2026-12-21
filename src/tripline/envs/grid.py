@@ -46,7 +46,7 @@ class GridConfig:
     ramp: float = 0.07  # worst one-step rise in line loading seen: 0.066
     balance_tol_rel: float = 0.003  # accepted gap between measured and implied generation, relative
     # load estimation from line telemetry, used when load telemetry fails its check
-    estimate_iters: int = 8
+    estimate_iters: int = 15
     estimate_step_mw: float = 0.5  # load change used to measure how line loadings respond
     estimate_fit: float = 1.5  # worst accepted mismatch, in units of the measurement noise bound
     # outage requests
@@ -325,18 +325,26 @@ class ThermalShield:
     sound if at most one channel is faulty; if that is incomplete too, it closes
     the line.
 
-    It never opens a line on load telemetry that fails the check. Instead it
-    estimates the loads from line telemetry and measured generation (a
-    least-squares fit through the power flow, started from the last loads it
-    trusted), accepts the estimate only if it reproduces every line reading to
-    within noise, and widens the study result by the error the line noise could
-    hide in that estimate. This also relies on at most one channel being faulty.
+    Before opening a line it also estimates the loads from line telemetry and
+    measured generation (a least-squares fit through the power flow, started
+    from loads that passed the check), and widens the study result by the error
+    line noise could hide in that estimate. The balance check cannot see load
+    errors that cancel out, so a line opens only if the study is safe for the
+    load readings and for the estimate. One of them may be set aside:
+
+    * load readings, if they fail the check;
+    * the estimate, if line readings are missing or no loads reproduce them,
+      since then line telemetry is the faulty channel.
+
+    If both would be set aside, or the fit does not settle, the line stays
+    closed. All of this relies on at most one channel being faulty.
     """
 
     def __init__(self, cfg: GridConfig, n_line: int, n_load: int):
         import numpy
+        from scipy.optimize import lsq_linear
 
-        self._np = numpy
+        self._np, self._lsq = numpy, lsq_linear
         self.cfg, self.n_line, self.n_load = cfg, n_line, n_load
         self.reset()
 
@@ -388,10 +396,12 @@ class ThermalShield:
         return base, response
 
     def _estimated_loads(self, obs: dict):
-        """Loads fitted to line telemetry and measured generation, or None.
+        """Fit loads to line telemetry and measured generation.
 
-        Returns the loads and a matrix that maps measurement errors, in units of
-        their noise bounds, to the load errors they would cause.
+        Returns a verdict and, if it is "ok", the loads and a matrix that maps
+        measurement errors, in units of their noise bounds, to the load errors
+        they would cause. "line fault" means line readings are missing or no
+        loads reproduce them; "unknown" means the fit did not settle.
         """
         cfg, np = self.cfg, self._np
         measured = []
@@ -399,35 +409,50 @@ class ThermalShield:
             r = obs[rho_key(i)]
             fresh = r.valid and math.isfinite(r.value) and obs["t"] - r.stamp < 1.0
             if not (fresh and 0.0 <= r.value <= cfg.telemetry_max):
-                return None
+                return "line fault", None
             measured.append(r.value)
         measured, gen = np.array(measured), obs["gen_total"]
         if gen <= 0.0:
-            return None
+            return "unknown", None
         gen_noise = cfg.balance_tol_rel * gen
         balance_row = np.ones((1, self.n_load)) / gen_noise
+
+        def linearize(x):
+            """Mismatch at loads `x` in units of noise, and its slope in the loads."""
+            loads = [float(v) for v in x]
+            found, implied = self._response(obs, WAIT, loads), obs["implied_generation"](loads)
+            if found is None or implied is None:
+                return None
+            miss = np.concatenate([(measured - found[0]) / cfg.telemetry_eps, [(gen - implied) / gen_noise]])
+            return miss, np.vstack([found[1] / cfg.telemetry_eps, balance_row])
+
+        verdicts = []
         for name in ("estimate", "vetted"):
             if name not in self._starts:
                 continue
             start, start_gen = self._starts[name]
             x = np.array(start) * gen / start_gen
+            at, settled = linearize(x), False
             for _ in range(cfg.estimate_iters):
-                found = self._response(obs, WAIT, [float(v) for v in x])
-                implied = obs["implied_generation"]([float(v) for v in x])
-                if found is None or implied is None:
+                if at is None or settled:
                     break
-                base, response = found
-                a = np.vstack([response / cfg.telemetry_eps, balance_row])
-                miss = np.concatenate([(measured - base) / cfg.telemetry_eps, [(gen - implied) / gen_noise]])
-                step = np.linalg.lstsq(a, miss, rcond=None)[0]
-                if np.abs(step).max() < 0.05:  # MW: the fit has settled
-                    if np.abs(miss).max() > cfg.estimate_fit:
+                miss, slope = at
+                # Damped Gauss-Newton with loads kept non-negative: shorten the step until the fit improves.
+                step = self._lsq(slope, miss, bounds=(-x - 1e-9, np.inf)).x
+                settled = True
+                for shorten in (1.0, 0.5, 0.25, 0.1):
+                    moved = np.maximum(x + shorten * step, 0.0)
+                    tried = linearize(moved)
+                    if tried is not None and tried[0] @ tried[0] < miss @ miss:
+                        settled = tried[0] @ tried[0] > 0.99 * (miss @ miss)
+                        x, at = moved, tried
                         break
-                    loads = [float(v) for v in x]
-                    self._starts["estimate"] = (loads, gen)
-                    return loads, np.linalg.pinv(a)
-                x = np.maximum(x + step, 0.0)
-        return None
+            if at is not None and np.abs(at[0]).max() <= cfg.estimate_fit:
+                loads = [float(v) for v in x]
+                self._starts["estimate"] = (loads, gen)
+                return "ok", (loads, np.linalg.pinv(at[1]))
+            verdicts.append("line fault" if settled else "unknown")
+        return ("line fault" if verdicts and set(verdicts) == {"line fault"} else "unknown"), None
 
     def _worst_case_estimated(self, obs: dict, action, loads: list[float], error_map) -> float:
         """Highest loading after `action` if every measurement were off by its full noise bound."""
@@ -474,11 +499,13 @@ class ThermalShield:
                     if worst + 2 * cfg.ramp <= cfg.limit:
                         allowed = True
                         self._sensitivity = max(worst - max(nominal), 0.0)
-            elif not open_lines:
-                estimated = self._estimated_loads(obs)
-                if estimated:
+            if not open_lines and (allowed or not vetted):
+                verdict, estimated = self._estimated_loads(obs)
+                if verdict == "ok":
                     worst = self._worst_case_estimated(obs, action, *estimated)
                     allowed = worst + 2 * cfg.ramp <= cfg.limit
+                else:
+                    allowed = allowed and verdict == "line fault"
             if not allowed:
                 kind, line, action = "wait", None, WAIT
 

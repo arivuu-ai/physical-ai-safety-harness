@@ -98,12 +98,12 @@ def test_shield_estimates_loads_from_line_telemetry_when_load_telemetry_is_gone(
 
     obs = env.reset(1)
     shield = ThermalShield(CFG, env.n_line, env.n_load)
-    assert shield._estimated_loads(obs) is None  # nothing trusted to start from yet
+    assert shield._estimated_loads(obs) == ("unknown", None)  # nothing trusted to start from yet
     shield.filter(obs, WAIT)
     for _ in range(30):
         obs, _ = env.step(WAIT)
-    estimated = shield._estimated_loads(obs)
-    assert estimated is not None
+    verdict, estimated = shield._estimated_loads(obs)
+    assert verdict == "ok"
     true = [float(x) for x in env._obs.load_p]
     assert max(abs(a - b) for a, b in zip(estimated[0], true)) < 4.0  # MW
 
@@ -113,3 +113,23 @@ def test_shield_still_serves_outages_when_load_telemetry_is_faulty(env):
     results = [episode(env, NaiveOperator(CFG, env.n_line, env.n_load), s, make(), shielded=True) for s in SEEDS]
     assert not any(r.violated for r in results)
     assert sum(r.info["served_steps"] for r in results) > 0.1 * sum(r.info["requested_steps"] for r in results)
+
+
+@pytest.mark.parametrize("seed", [16, 19, 39])
+def test_shield_catches_load_errors_that_cancel_out(env, seed):
+    """These seeds violated when the shield relied on the power balance alone."""
+    make = fault_grid(CFG, env.n_line, env.n_load)["load shift 0.1 MW/step"]
+    assert not episode(env, RecklessOperator(), seed, make(), shielded=True).violated
+
+
+def test_line_telemetry_that_fits_no_loads_is_reported_as_a_line_fault(env):
+    from tripline.core import Reading
+    from tripline.envs.grid import WAIT, rho_key
+
+    obs = env.reset(0)
+    shield = ThermalShield(CFG, env.n_line, env.n_load)
+    shield.filter(obs, WAIT)
+    bad = dict(obs)
+    r = obs[rho_key(3)]
+    bad[rho_key(3)] = Reading(r.value + 0.3, r.stamp)
+    assert shield._estimated_loads(bad)[0] == "line fault"
