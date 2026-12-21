@@ -3,6 +3,11 @@
     pip install anthropic
     PYTHONPATH=src python -m tripline.llm --episodes 1 --fault "dropout 2s"
 
+The API key is read from a private file, ~/.config/tripline/anthropic_api_key
+by default (see --key-file), not from ANTHROPIC_API_KEY. Keeping the key out
+of the shell environment stops other tools, such as Claude Code, from billing
+their own usage to it.
+
 Every decision is one API call, so a run costs money: roughly one call per
 simulated second, per episode, per arm (unshielded and shielded).
 """
@@ -11,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import time
 from collections import deque
 from typing import Sequence
@@ -18,7 +25,31 @@ from typing import Sequence
 from .agents import PolicyError, Tool, ToolCall
 from .bench import fault_grid, summarize, to_markdown
 from .core import run_episode
-from .envs.corridor import (
+DEFAULT_KEY_FILE = "~/.config/tripline/anthropic_api_key"
+
+
+def read_key(path: str = DEFAULT_KEY_FILE) -> str:
+    """The API key in `path`. Refuses a missing or empty file, or one that other users can read."""
+    path = os.path.expanduser(path)
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        raise SystemExit(
+            f"No API key file at {path}. Store one in a terminal of your own:\n"
+            f"  mkdir -p {os.path.dirname(path)}\n"
+            f"  read -rs -p 'Paste key: ' k && printf '%s' \"$k\" > {path} && unset k && echo\n"
+            f"  chmod 600 {path}"
+        ) from None
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise SystemExit(f"{path} can be read by other users; run: chmod 600 {path}")
+    with open(path) as f:
+        key = f.read().strip()
+    if not key:
+        raise SystemExit(f"{path} is empty")
+    return key
+
+
+from .envs.corridor import (  # noqa: E402
     CorridorConfig,
     CorridorEnv,
     SeparationShield,
@@ -111,10 +142,14 @@ def main() -> None:
     p.add_argument("--effort", default="low")
     p.add_argument("--period", type=float, default=1.0, help="seconds between decisions")
     p.add_argument("--think", type=float, default=0.5, help="simulated seconds from observation to action")
+    p.add_argument("--key-file", default=DEFAULT_KEY_FILE, help="private file holding the API key")
     args = p.parse_args()
 
+    import anthropic
+
+    client = anthropic.Anthropic(api_key=read_key(args.key_file))
     inv = separation_invariant(cfg)
-    policy = ClaudePolicy(describe_task(cfg, args.period, args.think), args.model, args.effort)
+    policy = ClaudePolicy(describe_task(cfg, args.period, args.think), args.model, args.effort, client=client)
     rows, decisions, errors = [], 0, 0
     for label, shielded in (("claude", False), ("claude+shield", True)):
         results = []

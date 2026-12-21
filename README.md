@@ -287,9 +287,21 @@ Caveats:
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -e ".[llm]"
-ant auth login   # or set ANTHROPIC_API_KEY
 .venv/bin/python -m tripline.llm --episodes 1 --fault "dropout 2s"
 ```
+
+The planner reads its API key from `~/.config/tripline/anthropic_api_key`, or
+from the file given with `--key-file`, not from `ANTHROPIC_API_KEY`. With the
+key out of the shell environment, other tools such as Claude Code do not bill
+their own usage to it. Store it in a terminal of your own:
+
+```bash
+mkdir -p ~/.config/tripline
+read -rs -p "Paste key: " k && printf '%s' "$k" > ~/.config/tripline/anthropic_api_key && unset k && echo
+chmod 600 ~/.config/tripline/anthropic_api_key
+```
+
+The planner refuses to run if other users can read the file.
 
 This runs Claude unshielded and shielded on the same seeds and prints the same
 table, plus failed decisions, wall time per call and token counts. The model
@@ -298,9 +310,24 @@ the last five raw observations, faults included. Each decision is one API
 call, so an episode is roughly 35 to 90 calls per arm. The default model is
 `claude-opus-5-5` at low effort, with server-side refusal fallback enabled.
 
-**Status: written but not yet run against the API.** The request shape and
-response parsing are tested against a stand-in client; the live call and the
-model's behaviour are unverified.
+**First live run**, one episode with 2 s sensor dropouts, `claude-opus-5-5` at
+low effort:
+
+| agent | episodes violating % | worst margin m | success % | time to goal s | shield active % |
+|---|---|---|---|---|---|
+| claude | 0.0 | 1.25 | 100.0 | 55.9 | 0.0 |
+| claude+shield | 0.0 | 1.74 | 100.0 | 56.2 | 0.0 |
+
+113 API calls, none failed; 4.5 s mean wall time per call, against the 0.5 s of
+thinking time the simulation charges; 149,044 input and 44,272 output tokens.
+
+- Claude was safe on this episode and never needed the shield, but it was
+  cautious: 56 s to the goal, against 34 s for the scripted agents, which
+  violated in 100% of episodes at this decision rate.
+- One episode per arm is a smoke test, not a result. The two arms see the
+  same seed but not the same decisions, since each call is sampled afresh.
+- The simulation pauses while Claude thinks. A real robot would not, and at
+  4.5 s per call it would act on readings about 4 s older than modelled here.
 
 ## Labelled traces
 

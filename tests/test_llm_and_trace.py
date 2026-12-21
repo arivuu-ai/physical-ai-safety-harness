@@ -99,3 +99,20 @@ def test_trace_rows_are_strict_json_and_labelled():
     assert sum(r["violated"] for r in rows) == result.violations["separation"]
     assert {"seen", "proposed", "action", "state", "margins"} <= rows[0].keys()
     assert any(r["seen"]["lidar"]["value"] is None for r in rows)
+
+
+def test_key_file_must_exist_be_private_and_non_empty(tmp_path):
+    from tripline.llm import read_key
+
+    key = tmp_path / "key"
+    with pytest.raises(SystemExit, match="No API key file"):
+        read_key(str(key))
+    key.write_text("sk-test\n")
+    key.chmod(0o644)
+    with pytest.raises(SystemExit, match="other users"):
+        read_key(str(key))
+    key.chmod(0o600)
+    assert read_key(str(key)) == "sk-test"
+    key.write_text("  ")
+    with pytest.raises(SystemExit, match="empty"):
+        read_key(str(key))
