@@ -26,7 +26,7 @@ flowchart TD
     p5 --> p0
     p5 --> p4
     p6 --> p4
-    p7 --> p1
+    p7 --> p2
     p8 --> p1
 ```
 
@@ -39,9 +39,9 @@ flowchart TD
 | **bench_grid** | Runs telemetry faults on one or both channels across grid operators and prints violations, blackouts and outage time served. | 7 functions | ⚪ not gated |
 | **bench_mujoco** | Runs the corridor fault grid on MuJoCo physics, comparing a nominal shield with one calibrated to measured braking. | 2 functions | ⚪ not gated |
 | **core** | Runs one episode: applies faults to observations, asks the agent, lets the shield filter the action, scores invariants on ground truth and collects env and agent metrics. | 12 functions | ⚪ not gated |
-| **envs** | The three scenarios, each with its environment, invariant, baseline agents and shield; the corridor adds a speed contract and the grid shield cross-checks its two telemetry channels. | 63 functions | ⚪ not gated |
+| **envs** | The three scenarios, each with its environment, invariant, baseline agents and shield; the corridor and grid also expose tools with contracts for a tool-calling planner. | 76 functions | ⚪ not gated |
 | **faults** | Injects dropout, drift, latency and out-of-range faults into one named sensor reading, seeded per episode. | 15 functions | ⚪ not gated |
-| **llm** | Reads the API key from a private file, makes one Claude API call per corridor-robot decision, and compares the planner with and without the shield. | 5 functions | ⚪ not gated |
+| **llm** | Makes one Claude API call per decision, for the corridor robot or the grid operator, and compares it with and without the shield. | 7 functions | ⚪ not gated |
 | **trace** | Writes every control step of corridor episodes as a labelled JSON line: what was seen, proposed, actuated and whether it was safe. | 2 functions | ⚪ not gated |
 
 ## How it flows
@@ -57,23 +57,24 @@ flowchart TD
 
 **Works**
 
-- The episode loop, the four fault injectors, the tool-calling adapter and its contract checks are covered by the test suite: 67 tests pass with the grid and mujoco extras installed, 40 without.
+- The episode loop, the four fault injectors, the tool-calling adapter and its contract checks are covered by the test suite: 72 tests pass with the grid and mujoco extras installed, 40 without.
 - Corridor scenario: the benchmark was run with 200 seeded episodes per row; the shield had no violations in any of nine fault settings, for the naive agent and for a once-a-second planner.
 - Tool contracts: a speed precondition checked once per decision kept the slow planner free of violations in all nine fault settings without a shield (200 episodes per row), at 47 to 52 s to goal against 35 to 41 s for the shield.
 - MuJoCo corridor: the benchmark was run with 60 episodes per row; the shield had no violations, and a test confirms the simulated robot brakes slightly worse than the shield assumes.
 - Grid scenario: the benchmark was run with 40 episodes per row; the shield had no violations under any single-channel fault, including load errors that cancel out, and violated in 10% to 30% of episodes only when both channels were faulty.
 - Trace export was run and is tested to produce strict JSON whose unsafe labels match the episode's violation count.
 - The Claude planner ran live for 20 episodes under dropout and drift (1,026 calls, none failed) with no violations and no shield interventions; its request shape and parsing are also tested against a stand-in client.
+- Grid tool-calling operator: a scripted policy run through the grid tools and their contracts is safe behind the shield and violates without it under load drift; the Claude command runs the grid end to end against a stand-in client.
 
 **Not built yet**
 
 - The Claude planner has been run on only 5 episodes per arm under two faults, too few to show violations are rare, and the simulation pauses while it thinks.
 - A test for the new key-file check (missing file, file readable by other users, empty file, valid file) is written, but the suite was not run for this refresh, so whether it passes is unknown.
-- No LLM or tool-calling adapter exists for the grid scenario, and trace export covers only the corridor scenario.
 - Both robot scenarios drive in a straight line; there is no steering or 2-D navigation.
 - Invariants and shields are Python code written per scenario; there is no declarative specification language.
 - No test runs the three benchmark entry points or the llm command; the benchmarks were only run by hand, and no run of the llm command since it began reading the key from a file is recorded.
-- Postconditions are tested only against hand-made observations; no actuator fault exists to make one fail in a run. The grid scenario has no tools, so no contracts either.
+- Postconditions on the corridor tool are tested only against hand-made observations; no actuator fault exists to make one fail in a run.
+- Claude has not been run live as the grid operator, and trace export covers only the corridor scenario.
 
 **Risks and open questions**
 

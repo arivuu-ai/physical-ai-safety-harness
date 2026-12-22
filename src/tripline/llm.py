@@ -1,15 +1,18 @@
-"""Claude as the planner in the corridor scenario.
+"""Claude as the planner, in the corridor or the grid scenario.
 
     pip install anthropic
     PYTHONPATH=src python -m tripline.llm --episodes 1 --fault "dropout 2s"
+    PYTHONPATH=src python -m tripline.llm --scenario grid --episodes 1 --fault "load drift -0.1 MW/step"
 
 The API key is read from a private file, ~/.config/tripline/anthropic_api_key
 by default (see --key-file), not from ANTHROPIC_API_KEY. Keeping the key out
 of the shell environment stops other tools, such as Claude Code, from billing
 their own usage to it.
 
-Every decision is one API call, so a run costs money: roughly one call per
-simulated second, per episode, per arm (unshielded and shielded).
+Every decision is one API call, so a run costs money. Corridor: roughly one call
+per simulated second, per episode, per arm (unshielded and shielded). Grid: one
+call per 5-minute step while an outage is requested or running, which is
+about 150 to 250 calls per one-day episode, per arm.
 """
 
 from __future__ import annotations
@@ -132,46 +135,82 @@ class ClaudePolicy:
         raise PolicyError(f"no tool call (stop_reason={response.stop_reason})")
 
 
-def main() -> None:
+def corridor_setup(args) -> dict:
     cfg = CorridorConfig()
-    faults = fault_grid(cfg)
+    return {
+        "faults": fault_grid(cfg),
+        "brief": describe_task(cfg, args.period, args.think),
+        "invariant": separation_invariant(cfg),
+        "env": lambda: CorridorEnv(cfg),
+        "agent": lambda policy: tool_agent(cfg, policy, args.period, args.think),
+        "shield": lambda: SeparationShield(cfg),
+        "summarize": summarize,
+        "columns": None,
+    }
+
+
+def grid_setup(args) -> dict:
+    from . import bench_grid
+    from .envs import grid
+
+    cfg = grid.GridConfig()
+    env = grid.GridEnv(cfg)
+    return {
+        "faults": bench_grid.fault_grid(cfg, env.n_line, env.n_load),
+        "brief": grid.describe_task(cfg),
+        "invariant": grid.thermal_invariant(cfg),
+        "env": lambda: env,
+        "agent": lambda policy: grid.tool_operator(policy),
+        "shield": lambda: grid.ThermalShield(cfg, env.n_line, env.n_load),
+        "summarize": bench_grid.summarize,
+        "columns": bench_grid.COLUMNS,
+    }
+
+
+def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--scenario", default="corridor", choices=["corridor", "grid"])
     p.add_argument("--episodes", type=int, default=1)
-    p.add_argument("--fault", default="dropout 2s", choices=list(faults))
+    p.add_argument("--fault", default=None, help="fault name from the scenario's benchmark; default: dropout 2s or none")
     p.add_argument("--model", default="claude-opus-5-5")
     p.add_argument("--effort", default="low")
-    p.add_argument("--period", type=float, default=1.0, help="seconds between decisions")
-    p.add_argument("--think", type=float, default=0.5, help="simulated seconds from observation to action")
+    p.add_argument("--period", type=float, default=1.0, help="corridor: seconds between decisions")
+    p.add_argument("--think", type=float, default=0.5, help="corridor: simulated seconds from observation to action")
     p.add_argument("--key-file", default=DEFAULT_KEY_FILE, help="private file holding the API key")
     args = p.parse_args()
+
+    setup = grid_setup(args) if args.scenario == "grid" else corridor_setup(args)
+    fault = args.fault or ("none" if args.scenario == "grid" else "dropout 2s")
+    if fault not in setup["faults"]:
+        p.error(f"unknown fault {fault!r}; choose from: {', '.join(setup['faults'])}")
 
     import anthropic
 
     client = anthropic.Anthropic(api_key=read_key(args.key_file))
-    inv = separation_invariant(cfg)
-    policy = ClaudePolicy(describe_task(cfg, args.period, args.think), args.model, args.effort, client=client)
-    rows, decisions, errors = [], 0, 0
+    inv = setup["invariant"]
+    policy = ClaudePolicy(setup["brief"], args.model, args.effort, client=client)
+    rows, totals = [], {"decisions": 0, "decision_errors": 0, "calls_rejected": 0, "post_failures": 0}
     for label, shielded in (("claude", False), ("claude+shield", True)):
         results = []
         for seed in range(args.episodes):
-            agent = tool_agent(cfg, policy, args.period, args.think)
-            results.append(
-                run_episode(
-                    CorridorEnv(cfg),
-                    agent,
-                    invariants=[inv],
-                    seed=seed,
-                    faults=faults[args.fault](),
-                    shield=SeparationShield(cfg) if shielded else None,
-                )
+            result = run_episode(
+                setup["env"](),
+                setup["agent"](policy),
+                invariants=[inv],
+                seed=seed,
+                faults=setup["faults"][fault](),
+                shield=setup["shield"]() if shielded else None,
             )
-            decisions += agent.agent.decisions
-            errors += agent.agent.errors
-        rows.append({"fault": args.fault, "agent": label, **summarize(results, inv.name)})
+            results.append(result)
+            for key in totals:
+                totals[key] += result.info.get(key, 0)
+        rows.append({"fault": fault, "agent": label, **setup["summarize"](results, inv.name)})
 
-    print(to_markdown(rows))
+    print(to_markdown(rows, setup["columns"]) if setup["columns"] else to_markdown(rows))
     print(
-        f"\n{policy.calls} API calls, {errors} of {decisions} decisions failed and held the previous command, "
+        f"\n{policy.calls} API calls; of {totals['decisions']} decisions, {totals['decision_errors']} failed and held "
+        f"the previous command, {totals['calls_rejected']} were rejected by a precondition and "
+        f"{totals['post_failures']} failed a postcondition; "
         f"{policy.seconds / max(policy.calls, 1):.2f} s mean wall time per call, "
         f"{policy.input_tokens} input / {policy.output_tokens} output tokens ({args.model}, effort {args.effort})"
     )

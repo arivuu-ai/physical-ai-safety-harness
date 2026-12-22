@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 40 tests, ~4 s (67 with the grid and mujoco extras installed, ~2 min)
+python -m pytest -q                                   # 40 tests, ~4 s (72 with the grid and mujoco extras installed, ~2.5 min)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -337,8 +337,28 @@ Caveats:
 - The ramp bound was measured on the same data the benchmark runs on.
 - The worst-case study sweep relies on line flows being close to linear in the
   loads. That is an approximation, not a proof.
-- There is no slow-planner or LLM row here; a 5-minute step leaves a planner
-  ample time.
+- There is no slow-planner row here; a 5-minute step leaves a planner ample
+  time.
+
+### A tool-calling operator
+
+`tool_operator` in `envs/grid.py` runs any tool-calling policy as the
+operator, with `disconnect_line`, `reconnect_line` and `wait`. The policy is
+consulted only while an outage is requested or running, about 200 of the 288
+steps in a day. Its observation includes a study of the requested outage run
+on the load readings as received, so faulty loads mislead it as they do the
+naive operator.
+
+The tools carry contracts for procedure, not for the thermal limit: a line
+may be opened only if a crew asked for it and no other line is open, and
+afterwards it must be in the state the call asked for. When the shield blocks
+a disconnect, the line stays in service, the postcondition fails, and the
+planner is told in its next observation.
+
+A scripted policy with the naive operator's rule is tested through this path:
+safe behind the shield, and violating without it under load drift. Claude can
+be run as the operator (next section) but **has not been run live on the grid
+yet**; that path is tested against a stand-in client only.
 
 ## Running Claude as the planner
 
@@ -364,8 +384,12 @@ This runs Claude unshielded and shielded on the same seeds and prints the same
 table, plus failed decisions, wall time per call and token counts. The model
 gets the task brief in `describe_task` (the same facts the shield assumes) and
 the last five raw observations, faults included. Each decision is one API
-call, so an episode is roughly 35 to 90 calls per arm. The default model is
+call, so a corridor episode is roughly 35 to 90 calls per arm. The default model is
 `claude-opus-5-5` at low effort, with server-side refusal fallback enabled.
+
+For the grid, add `--scenario grid` and a fault name from the grid table, for
+example `--fault "load drift -0.1 MW/step"`. A one-day episode is about 200
+calls per arm.
 
 **Live runs**, `claude-opus-5-5` at low effort, 5 episodes per row (the
 scripted slow-planner rows from the table above are 200 episodes, same timing):
@@ -414,7 +438,7 @@ invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 
 - A 2-D robot scenario with steering and a lidar fan; both corridor versions
   drive in a straight line.
-- A tool-calling adapter for the grid scenario.
+- A live run of Claude as the grid operator; the path exists and is tested against a stand-in client.
 - A declarative spec language; invariants are Python functions.
 
 ## Lab exercises

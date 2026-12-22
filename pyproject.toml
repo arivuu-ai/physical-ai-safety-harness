@@ -12,7 +12,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest"]
 llm = ["anthropic>=2.20"]
-grid = ["grid2op>=1.12", "lightsim2grid"]
+grid = ["grid2op>=1.12", "lightsim2grid", "scipy"]
 mujoco = ["mujoco>=3"]
 
 [tool.setuptools.packages.find]
