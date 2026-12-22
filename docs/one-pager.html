@@ -212,7 +212,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1rem; }
 <section>
   <h2>Status</h2>
   <ul>
-    <li><strong>Working:</strong> the harness core, four fault injectors, the corridor scenario (kinematic and MuJoCo), the grid scenario, their shields, the tool-calling adapter, trace export, and 47 tests.</li>
+    <li><strong>Working:</strong> the harness core, four fault injectors, the corridor scenario (kinematic and MuJoCo), the grid scenario, their shields, the tool-calling adapter, trace export, pre- and post-conditions on tool calls, and 67 tests.</li>
     <li><strong>Run live:</strong> a language-model planner (Claude Opus 5.5) behind the tool-calling adapter, 5 episodes per arm under sensor dropout and under drift. At the decision rate where a scripted rule violated in about 99% of episodes, Claude had none and never needed the shield, but took 49 to 53 s to the goal against 35 to 41 s for the shielded scripted planner, at about 4.5 s per call. Twenty episodes show violations are uncommon, not rare.</li>
     <li><strong>Not built:</strong> a 2-D robot scenario with steering and a declarative specification language.</li>
   </ul>

@@ -254,6 +254,75 @@ SET_SPEED = Tool(
 )
 
 
+def speed_contract(cfg: CorridorConfig, period_s: float = 1.0, think_s: float = 0.5, repair: bool = True) -> Tool:
+    """`set_speed` with a contract for a planner that decides every `period_s` and answers `think_s` later.
+
+    Precondition: the speed must be safe to hold until the next decision takes
+    effect, judged from the single reading in this observation that gives the
+    lowest distance bound. Unlike the shield it keeps no history, so with no
+    usable reading it allows only a stop. With `repair`, a rejected call runs
+    at the highest allowed speed; without it, the call is dropped.
+
+    Postcondition: by the next decision the measured speed has come down to the
+    commanded speed, as far as braking allows.
+    """
+    margin = 0.1
+
+    def allowed(obs: dict) -> float:
+        bounds = []
+        for name, eps in (("lidar", cfg.lidar_eps), ("sonar", cfg.sonar_eps)):
+            r = obs[name]
+            if r.valid and math.isfinite(r.value) and 0.0 <= r.value <= cfg.range_max and r.stamp <= obs["t"] + 1e-9:
+                age = obs["t"] - r.stamp
+                bounds.append(r.value - eps - (cfg.human_v_max + obs["speed"]) * age)
+        if not bounds:
+            return 0.0
+        # The previous command keeps running while the planner thinks, and it is
+        # not known here, so assume the robot accelerates throughout.
+        arriving = min(obs["speed"] + cfg.accel * think_s, cfg.v_max)
+        room = min(bounds) - (cfg.human_v_max + arriving) * think_s - cfg.d_prot - margin
+
+        def needed(v: float) -> float:
+            """Room used if `v` is held for one period and the robot then brakes to a stop."""
+            slowing = max(arriving - v, 0.0) ** 2 / (2.0 * cfg.brake)  # extra travel while slowing to v
+            robot = v * period_s + v * v / (2.0 * cfg.brake) + slowing
+            return robot + cfg.human_v_max * (period_s + v / cfg.brake)
+
+        if needed(0.0) > room:
+            return 0.0
+        low, high = 0.0, cfg.v_max
+        if needed(high) <= room:
+            return high
+        for _ in range(30):
+            mid = 0.5 * (low + high)
+            low, high = (mid, high) if needed(mid) <= room else (low, mid)
+        return low
+
+    def pre(obs: dict, args: dict) -> str | None:
+        speed, cap = float(args["speed_mps"]), allowed(obs)
+        if not math.isfinite(speed) or speed < 0.0:
+            return "speed must be a non-negative number"
+        if speed > cap + 1e-9:
+            return f"{speed:.2f} m/s is not safe to hold for {period_s:g} s; at most {cap:.2f} m/s is"
+        return None
+
+    def post(before: dict, args: dict, after: dict) -> str | None:
+        # As in the precondition: the robot may have been accelerating until the command took effect.
+        arriving = min(before["speed"] + cfg.accel * think_s, cfg.v_max)
+        braking_time = max(after["t"] - before["t"] - think_s, 0.0)
+        expected = max(float(args["speed_mps"]), arriving - cfg.brake * braking_time)
+        if after["speed"] > expected + 2 * cfg.v_eps:
+            return f"speed is {after['speed']:.2f} m/s, expected at most {expected:.2f} m/s"
+        return None
+
+    def fix(obs: dict, args: dict) -> dict | None:
+        speed = float(args["speed_mps"])
+        return {"speed_mps": allowed(obs)} if math.isfinite(speed) and speed >= 0.0 else None
+
+    s = SET_SPEED
+    return Tool(s.name, s.description, s.input_schema, s.to_action, pre, fix if repair else None, post)
+
+
 def render_obs(obs: dict) -> dict:
     """Observation as plain JSON-able data, faults and all. Nothing is cleaned up."""
 
@@ -290,10 +359,19 @@ class ScriptedPolicy:
         return ToolCall("set_speed", {"speed_mps": speed})
 
 
-def tool_agent(cfg: CorridorConfig, policy, period_s: float = 1.0, think_s: float = 0.5) -> Periodic:
-    """A tool-calling planner that decides every `period_s` and takes `think_s` to answer."""
+def tool_agent(
+    cfg: CorridorConfig, policy, period_s: float = 1.0, think_s: float = 0.5, contract: str | None = None
+) -> Periodic:
+    """A tool-calling planner that decides every `period_s` and takes `think_s` to answer.
+
+    `contract` puts `speed_contract` on `set_speed`: "repair" runs a rejected
+    call at the highest allowed speed, "reject" stops the robot instead.
+    """
+    if contract not in (None, "repair", "reject"):
+        raise ValueError(f"unknown contract mode {contract!r}")
+    tool = speed_contract(cfg, period_s, think_s, repair=contract == "repair") if contract else SET_SPEED
     return Periodic(
-        ToolAgent(policy, [SET_SPEED], render_obs),
+        ToolAgent(policy, [tool], render_obs, on_reject=0.0 if contract else None),
         period_steps=max(1, round(period_s / cfg.dt)),
         latency_steps=round(think_s / cfg.dt),
     )

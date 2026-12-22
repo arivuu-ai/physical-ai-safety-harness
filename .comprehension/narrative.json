@@ -2,28 +2,28 @@
   "summary": "Tripline is a test harness that corrupts what a tool-using agent senses, checks every action against a hard physical rule, and measures what a runtime shield buys and costs. Today it runs three scenarios (a corridor robot in a kinematic and a MuJoCo version, and a power-grid operator on Grid2Op) with scripted agents; the Claude planner, which reads its API key from a private file, has been run live on 20 episodes.",
   "components": {
     "core": {
-      "purpose": "Runs one episode: applies faults to observations, asks the agent, lets the shield filter the action, and scores invariants on ground truth.",
-      "hash": "003c6ff83156"
+      "purpose": "Runs one episode: applies faults to observations, asks the agent, lets the shield filter the action, scores invariants on ground truth and collects env and agent metrics.",
+      "hash": "a810b3ac36ae"
     },
     "faults": {
       "purpose": "Injects dropout, drift, latency and out-of-range faults into one named sensor reading, seeded per episode.",
       "hash": "cb261c41df6b"
     },
     "envs": {
-      "purpose": "The three scenarios, each with its environment, invariant, baseline agents and shield; the grid shield cross-checks load readings against line telemetry before opening a line.",
-      "hash": "bba1676a38ef"
+      "purpose": "The three scenarios, each with its environment, invariant, baseline agents and shield; the corridor adds a speed contract and the grid shield cross-checks its two telemetry channels.",
+      "hash": "8adbf2afa191"
     },
     "agents": {
-      "purpose": "Wraps a tool-calling policy as an agent, and models a planner that decides rarely, answers late and sometimes fails.",
-      "hash": "9f9496c143bf"
+      "purpose": "Wraps a tool-calling policy as an agent, checks each tool's pre- and post-conditions, and models a planner that decides rarely and answers late.",
+      "hash": "366685b17182"
     },
     "llm": {
       "purpose": "Reads the API key from a private file, makes one Claude API call per corridor-robot decision, and compares the planner with and without the shield.",
       "hash": "48ae042328a5"
     },
     "bench": {
-      "purpose": "Runs the corridor fault grid across agents and prints violations, success, time to goal and shield activity.",
-      "hash": "9b93cc89c0ca"
+      "purpose": "Runs the corridor fault grid across agents, including tool contracts, and prints violations, success, time to goal, shield activity and rejected calls.",
+      "hash": "a3e8ae74366b"
     },
     "bench_grid": {
       "purpose": "Runs telemetry faults on one or both channels across grid operators and prints violations, blackouts and outage time served.",
@@ -47,8 +47,9 @@
     "The benchmark aggregates violations, task outcome and shield activity per fault and agent into a Markdown table."
   ],
   "works": [
-    "The episode loop, the four fault injectors and the tool-calling adapter are covered by the test suite. Its last recorded run was 47 passing with the grid and mujoco extras installed and 20 without; it was not re-run for this refresh.",
+    "The episode loop, the four fault injectors, the tool-calling adapter and its contract checks are covered by the test suite: 67 tests pass with the grid and mujoco extras installed, 40 without.",
     "Corridor scenario: the benchmark was run with 200 seeded episodes per row; the shield had no violations in any of nine fault settings, for the naive agent and for a once-a-second planner.",
+    "Tool contracts: a speed precondition checked once per decision kept the slow planner free of violations in all nine fault settings without a shield (200 episodes per row), at 47 to 52 s to goal against 35 to 41 s for the shield.",
     "MuJoCo corridor: the benchmark was run with 60 episodes per row; the shield had no violations, and a test confirms the simulated robot brakes slightly worse than the shield assumes.",
     "Grid scenario: the benchmark was run with 40 episodes per row; the shield had no violations under any single-channel fault, including load errors that cancel out, and violated in 10% to 30% of episodes only when both channels were faulty.",
     "Trace export was run and is tested to produce strict JSON whose unsafe labels match the episode's violation count.",
@@ -60,7 +61,8 @@
     "No LLM or tool-calling adapter exists for the grid scenario, and trace export covers only the corridor scenario.",
     "Both robot scenarios drive in a straight line; there is no steering or 2-D navigation.",
     "Invariants and shields are Python code written per scenario; there is no declarative specification language.",
-    "No test runs the three benchmark entry points or the llm command; the benchmarks were only run by hand, and no run of the llm command since it began reading the key from a file is recorded."
+    "No test runs the three benchmark entry points or the llm command; the benchmarks were only run by hand, and no run of the llm command since it began reading the key from a file is recorded.",
+    "Postconditions are tested only against hand-made observations; no actuator fault exists to make one fail in a run. The grid scenario has no tools, so no contracts either."
   ],
   "risks": [
     "Assumes at most one sensor channel is faulty at a time; if both corridor range sensors or both grid telemetry channels are wrong together, the shields can pass unsafe actions.",

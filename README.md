@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 20 tests, ~4 s (47 with the grid and mujoco extras installed, ~3 min)
+python -m pytest -q                                   # 40 tests, ~4 s (67 with the grid and mujoco extras installed, ~2 min)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -29,7 +29,7 @@ invariants are always scored against ground truth  <-------------+
 | Episode loop, `Reading`, `Invariant` | `src/tripline/core.py` | Domain-agnostic. Any env, agent, shield or fault that fits the protocols plugs in. |
 | Fault injectors | `src/tripline/faults.py` | `Dropout`, `Drift`, `LatencySpike`, `OutOfRange`, seeded per episode. |
 | Corridor scenario | `src/tripline/envs/corridor.py` | Environment, invariant, baseline agents, the shield, and the `set_speed` tool. |
-| Tool-calling adapters | `src/tripline/agents.py` | `ToolAgent` wraps any policy that returns a tool call; `Periodic` models a planner that decides rarely and slowly. |
+| Tool-calling adapters | `src/tripline/agents.py` | `ToolAgent` wraps any policy that returns a tool call and checks each tool's pre- and post-conditions; `Periodic` models a planner that decides rarely and slowly. |
 | Physics corridor | `src/tripline/envs/corridor_mujoco.py`, `src/tripline/bench_mujoco.py` | The corridor scenario on MuJoCo. Optional; needs `mujoco`. |
 | Grid scenario | `src/tripline/envs/grid.py`, `src/tripline/bench_grid.py` | Second domain, on Grid2Op. Optional; needs `grid2op`. |
 | Trace export | `src/tripline/trace.py` | Writes every control step as a labelled JSON line. |
@@ -114,6 +114,63 @@ timing.
 A rule that is safe at 20 Hz violates the invariant in every episode at 1 Hz
 with no sensor fault at all. The shield runs every control step on the held
 command and removes the violations, at a cost of about 6 s to goal.
+
+## Pre- and post-conditions on tool calls
+
+A `Tool` can carry a contract, in any scenario:
+
+```python
+Tool(
+    name="set_speed", description=..., input_schema=..., to_action=...,
+    pre=lambda obs, args: None or "why this call must not run now",
+    repair=lambda obs, args: {...} or None,        # optional: an allowed input to run instead
+    post=lambda before, args, after: None or "why the call did not have its effect",
+)
+```
+
+`ToolAgent` checks `pre` on what the agent sensed before the call runs. A
+rejected call is repaired if the tool says how, and otherwise replaced by the
+agent's `on_reject` action. `post` is checked at the next decision. Rejections
+and failed postconditions are counted, and the reason is given back to the
+planner in its next observation, under `last_call`.
+
+`speed_contract` in `envs/corridor.py` is the worked example: a speed is
+allowed only if it is safe to hold until the next decision takes effect.
+200 episodes per row, same slow planner as above, no shield unless stated:
+
+| fault | agent | episodes violating % | worst margin m | time to goal s | calls rejected % |
+|---|---|---|---|---|---|
+| none | slow-planner | 100.0 | -1.87 | 33.9 | - |
+| none | slow-planner+shield | 0.0 | 0.25 | 39.8 | - |
+| none | slow-planner+contract (reject) | 0.0 | 0.51 | 54.3 | 45.8 |
+| none | slow-planner+contract (repair) | 0.0 | 0.43 | 47.4 | 38.7 |
+| dropout 2s | slow-planner+shield | 0.0 | 0.25 | 40.8 | - |
+| dropout 2s | slow-planner+contract (reject) | 0.0 | 0.67 | 56.0 | 46.5 |
+| dropout 2s | slow-planner+contract (repair) | 0.0 | 0.43 | 49.2 | 40.5 |
+| drift 0.2m/s | slow-planner+shield | 0.0 | 0.24 | 34.9 | - |
+| drift 0.2m/s | slow-planner+contract (reject) | 0.0 | 0.51 | 54.3 | 56.1 |
+| drift 0.2m/s | slow-planner+contract (repair) | 0.0 | 0.41 | 47.3 | 54.9 |
+| latency 0.8s | slow-planner+shield | 0.0 | 0.25 | 41.1 | - |
+| latency 0.8s | slow-planner+contract (reject) | 0.0 | 0.63 | 68.3 | 56.7 |
+| latency 0.8s | slow-planner+contract (repair) | 0.0 | 0.44 | 51.9 | 51.1 |
+
+The contract had no violations in any of the nine fault settings, in either
+mode, and with the shield added behind it the shield changed almost nothing
+(under 0.02% of steps).
+
+- A contract checked once per decision can be as safe as a shield, but it has
+  to cover the whole time the command is held, so it is slower: 47 to 52 s
+  with repair against 35 to 41 s for the shield, which re-checks every 50 ms.
+- Rejecting costs more than repairing. This scripted planner ignores the
+  rejection reason and asks for the same speed again, so each rejection is a
+  full stop. A planner that reads `last_call` could do better.
+- The first version of this contract violated in 1 of 200 episodes, by 1 cm.
+  It assumed the robot kept its current speed while the planner was thinking;
+  in fact the previous command keeps running and the robot may still be
+  accelerating. The harness found that, and the contract now assumes it.
+- The postcondition never failed, because the simulated robot always obeys.
+  It is tested against hand-made observations only; there is no actuator
+  fault in the harness to exercise it.
 
 ## The corridor on MuJoCo physics
 
@@ -364,5 +421,6 @@ invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 
 1. Inject drift on sonar as well as lidar and watch the single-fault assumption fail.
 2. Add a third range sensor and replace the pessimistic min-fusion with fault-tolerant interval fusion (Marzullo). With two sensors and one possibly faulty, the pessimistic bound is already the best sound one.
-3. Write a second invariant, such as a speed limit near the goal, and a shield for it.
+3. Write a second invariant, such as a speed limit near the goal, and a shield or a tool contract for it.
 4. Log safe and unsafe traces and learn the invariant back from them.
+5. Add an actuator fault, such as weak brakes, and check that the speed postcondition reports it.

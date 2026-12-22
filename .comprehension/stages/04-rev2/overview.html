@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Physical-AI-Safety-Harness: state at rev2</title>
+<style>
+  :root {
+    --surface: #ffffff; --surface-2: #f6f6f6; --ink: #0b0b0b; --ink-2: #5a5a5a;
+    --hair: #e7e7e7; --axis: #c2c2c2;
+    --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --surface: #191919; --surface-2: #232323; --ink: #f2f2f2; --ink-2: #a8a8a8;
+            --hair: #303030; --axis: #6a6a6a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--surface); color: var(--ink); }
+  .page { max-width: 1040px; margin: 0 auto; padding: 28px 24px 56px; }
+  h1 { font-size: 24px; margin: 0 0 2px; font-weight: 650; text-wrap: balance; }
+  h2 { font-size: 13px; margin: 40px 0 12px; color: var(--ink-2); font-weight: 600;
+       text-transform: uppercase; letter-spacing: .06em; }
+  .meta { color: var(--ink-2); font-size: 13px; }
+  .lede { font-size: 18px; line-height: 1.45; margin: 18px 0 0; max-width: 70ch; }
+  .todo { color: var(--ink-2); font-style: italic; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 12px 36px; margin-top: 22px; }
+  .tile b { font-size: 24px; font-weight: 600; display: block; font-variant-numeric: tabular-nums; }
+  .tile span { color: var(--ink-2); font-size: 12px; }
+  #picture { position: relative; overflow-x: auto; }
+  #arrows { position: absolute; left: 0; top: 0; pointer-events: none; }
+  #arrows path { fill: none; stroke: var(--axis); stroke-width: 1.5; }
+  #arrows path.on { stroke: var(--ink); stroke-width: 2; }
+  .layer { display: flex; justify-content: center; gap: 20px; margin-bottom: 44px; position: relative; }
+  .layer:last-child { margin-bottom: 0; }
+  .part { width: 220px; flex: none; background: var(--surface-2); border: 1px solid var(--hair);
+          border-radius: 10px; padding: 12px 14px; cursor: default; }
+  .part.dim { opacity: .35; }
+  .part h3 { margin: 0 0 4px; font-size: 15px; }
+  .part p { margin: 0; font-size: 13px; line-height: 1.4; }
+  code { font: 0.92em ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface-2); padding: 0 3px; border-radius: 3px; }
+  .part code { background: var(--hair); }
+  .part .foot { margin-top: 8px; color: var(--ink-2); font-size: 12px; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+  .dot.untracked { border: 1.5px solid var(--axis); }
+  .dot.green { background: var(--good); } .dot.amber { background: var(--warning); } .dot.red { background: var(--critical); }
+  .stale { display: block; margin-top: 6px; font-size: 12px; color: var(--ink-2); }
+  .legend { color: var(--ink-2); font-size: 12px; margin: 0 0 18px; display: flex; flex-wrap: wrap; gap: 4px 18px; }
+  ol.flow { list-style: none; counter-reset: step; padding: 0; margin: 0; display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+  ol.flow li { counter-increment: step; border-top: 2px solid var(--axis); padding-top: 8px; font-size: 14px; }
+  ol.flow li::before { content: counter(step); display: block; font-weight: 600; color: var(--ink-2); font-size: 12px; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 24px; }
+  .cols h3 { font-size: 14px; margin: 0 0 6px; }
+  .cols ul { margin: 0; padding-left: 18px; font-size: 14px; }
+  .cols li { margin-bottom: 4px; }
+  .note { margin-top: 28px; color: var(--ink-2); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1 id="title"></h1>
+  <div class="meta" id="meta"></div>
+  <p class="lede" id="lede"></p>
+  <div class="tiles" id="tiles"></div>
+
+  <h2>The picture</h2>
+  <div class="legend">
+    <span>An arrow means "uses"; uses implied by a longer route are hidden until you hover a part.</span>
+    <span><i class="dot green"></i>owned</span><span><i class="dot amber"></i>partly owned</span>
+    <span><i class="dot red"></i>unowned</span><span><i class="dot untracked"></i>not gated</span>
+  </div>
+  <div id="picture"><svg id="arrows"><defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--axis);stroke:none"/></marker></defs></svg></div>
+
+  <h2>How it flows</h2>
+  <ol class="flow" id="flow"></ol>
+
+  <h2>Where it stands</h2>
+  <div class="cols">
+    <div><h3>Works</h3><ul id="works"></ul></div>
+    <div><h3>Not built yet</h3><ul id="not_yet"></ul></div>
+    <div><h3>Risks and open questions</h3><ul id="risks"></ul></div>
+  </div>
+  <p class="note" id="note"></p>
+</div>
+<script>
+const OV = {"project": "Physical-AI-Safety-Harness", "stage": "rev2", "date": "2026-12-22", "summary": "Tripline is a test harness that corrupts what a tool-using agent senses, checks every action against a hard physical rule, and measures what a runtime shield buys and costs. Today it runs three scenarios (a corridor robot in a kinematic and a MuJoCo version, and a power-grid operator on Grid2Op) with scripted agents; the Claude planner, which reads its API key from a private file, has been run live on 20 episodes.", "parts": {"agents": {"modules": ["tripline.agents"], "functions": 11, "critical": 0, "owned": 0, "state": "untracked", "signals": ["mutates_state"], "doc": "Adapters that turn a tool-calling policy (scripted or an LLM) into a harness agent.", "untested": 0, "uses": [], "deps": [], "hash": "366685b17182", "shows": [], "purpose": "Wraps a tool-calling policy as an agent, checks each tool's pre- and post-conditions, and models a planner that decides rarely and answers late.", "stale": false, "label": "not gated"}, "bench": {"modules": ["tripline.bench"], "functions": 7, "critical": 0, "owned": 0, "state": "untracked", "signals": ["io"], "doc": "Corridor benchmark: fault grid x {unshielded, shielded, stand-still}.", "untested": 0, "uses": ["core", "envs", "faults"], "deps": [], "hash": "a3e8ae74366b", "shows": ["envs", "faults"], "purpose": "Runs the corridor fault grid across agents, including tool contracts, and prints violations, success, time to goal, shield activity and rejected calls.", "stale": false, "label": "not gated"}, "bench_grid": {"modules": ["tripline.bench_grid"], "functions": 7, "critical": 0, "owned": 0, "state": "untracked", "signals": [], "doc": "Grid benchmark: telemetry fault grid x operators, with and without the shield.", "untested": 0, "uses": ["bench", "core", "envs", "faults"], "deps": [], "hash": "a275a7afab5f", "shows": ["bench"], "purpose": "Runs telemetry faults on one or both channels across grid operators and prints violations, blackouts and outage time served.", "stale": false, "label": "not gated"}, "bench_mujoco": {"modules": ["tripline.bench_mujoco"], "functions": 2, "critical": 0, "owned": 0, "state": "untracked", "signals": [], "doc": "Corridor benchmark on MuJoCo physics.", "untested": 0, "uses": ["bench", "envs"], "deps": [], "hash": "e9f511305b8e", "shows": ["bench"], "purpose": "Runs the corridor fault grid on MuJoCo physics, comparing a nominal shield with one calibrated to measured braking.", "stale": false, "label": "not gated"}, "core": {"modules": ["tripline.core"], "functions": 12, "critical": 0, "owned": 0, "state": "untracked", "signals": [], "doc": "Domain-agnostic core: readings, invariants, and the episode loop.", "untested": 0, "uses": [], "deps": [], "hash": "a810b3ac36ae", "shows": [], "purpose": "Runs one episode: applies faults to observations, asks the agent, lets the shield filter the action, scores invariants on ground truth and collects env and agent metrics.", "stale": false, "label": "not gated"}, "envs": {"modules": ["tripline.envs", "tripline.envs.corridor", "tripline.envs.corridor_mujoco", "tripline.envs.grid"], "functions": 63, "critical": 0, "owned": 0, "state": "untracked", "signals": ["mutates_state", "swallows_errors"], "doc": "Mobile robot in a corridor shared with people.", "untested": 0, "uses": ["agents", "core"], "deps": ["grid2op", "lightsim2grid", "mujoco", "numpy", "scipy"], "hash": "8adbf2afa191", "shows": ["agents", "core"], "purpose": "The three scenarios, each with its environment, invariant, baseline agents and shield; the corridor adds a speed contract and the grid shield cross-checks its two telemetry channels.", "stale": false, "label": "not gated"}, "faults": {"modules": ["tripline.faults"], "functions": 15, "critical": 0, "owned": 0, "state": "untracked", "signals": ["mutates_state"], "doc": "Sensor fault injectors. Each wraps one named sensor and is seeded per episode.", "untested": 0, "uses": ["core"], "deps": [], "hash": "cb261c41df6b", "shows": ["core"], "purpose": "Injects dropout, drift, latency and out-of-range faults into one named sensor reading, seeded per episode.", "stale": false, "label": "not gated"}, "llm": {"modules": ["tripline.llm"], "functions": 5, "critical": 0, "owned": 0, "state": "untracked", "signals": ["io", "mutates_state"], "doc": "Claude as the planner in the corridor scenario.", "untested": 0, "uses": ["agents", "bench", "core", "envs"], "deps": ["anthropic"], "hash": "48ae042328a5", "shows": ["bench"], "purpose": "Reads the API key from a private file, makes one Claude API call per corridor-robot decision, and compares the planner with and without the shield.", "stale": false, "label": "not gated"}, "trace": {"modules": ["tripline.trace"], "functions": 2, "critical": 0, "owned": 0, "state": "untracked", "signals": ["io", "mutates_state"], "doc": "Export labelled step traces as JSON Lines.", "untested": 0, "uses": ["bench", "core", "envs"], "deps": [], "hash": "7dfbe10f0f19", "shows": ["bench"], "purpose": "Writes every control step of corridor episodes as a labelled JSON line: what was seen, proposed, actuated and whether it was safe.", "stale": false, "label": "not gated"}}, "rows": [["bench_grid", "bench_mujoco", "llm", "trace"], ["bench"], ["envs", "faults"], ["agents", "core"]], "flow": ["A benchmark picks a scenario, a fault setting, an agent and optionally a shield, then calls run_episode once per seed.", "Each step, the environment produces sensor readings and the fault injectors corrupt the ones they are attached to.", "The agent sees only the corrupted readings and proposes an action, such as a speed or a line switch.", "The shield, if present, sees the same corrupted readings and may replace the action with a safer one; each replacement is counted.", "The environment applies the action, and the invariant is scored against the true state, never the sensed one.", "The benchmark aggregates violations, task outcome and shield activity per fault and agent into a Markdown table."], "works": ["The episode loop, the four fault injectors, the tool-calling adapter and its contract checks are covered by the test suite: 67 tests pass with the grid and mujoco extras installed, 40 without.", "Corridor scenario: the benchmark was run with 200 seeded episodes per row; the shield had no violations in any of nine fault settings, for the naive agent and for a once-a-second planner.", "Tool contracts: a speed precondition checked once per decision kept the slow planner free of violations in all nine fault settings without a shield (200 episodes per row), at 47 to 52 s to goal against 35 to 41 s for the shield.", "MuJoCo corridor: the benchmark was run with 60 episodes per row; the shield had no violations, and a test confirms the simulated robot brakes slightly worse than the shield assumes.", "Grid scenario: the benchmark was run with 40 episodes per row; the shield had no violations under any single-channel fault, including load errors that cancel out, and violated in 10% to 30% of episodes only when both channels were faulty.", "Trace export was run and is tested to produce strict JSON whose unsafe labels match the episode's violation count.", "The Claude planner ran live for 20 episodes under dropout and drift (1,026 calls, none failed) with no violations and no shield interventions; its request shape and parsing are also tested against a stand-in client."], "not_yet": ["The Claude planner has been run on only 5 episodes per arm under two faults, too few to show violations are rare, and the simulation pauses while it thinks.", "A test for the new key-file check (missing file, file readable by other users, empty file, valid file) is written, but the suite was not run for this refresh, so whether it passes is unknown.", "No LLM or tool-calling adapter exists for the grid scenario, and trace export covers only the corridor scenario.", "Both robot scenarios drive in a straight line; there is no steering or 2-D navigation.", "Invariants and shields are Python code written per scenario; there is no declarative specification language.", "No test runs the three benchmark entry points or the llm command; the benchmarks were only run by hand, and no run of the llm command since it began reading the key from a file is recorded.", "Postconditions are tested only against hand-made observations; no actuator fault exists to make one fail in a run. The grid scenario has no tools, so no contracts either."], "risks": ["Assumes at most one sensor channel is faulty at a time; if both corridor range sensors or both grid telemetry channels are wrong together, the shields can pass unsafe actions.", "Assumes the corridor robot brakes at 2 m/s\u00b2 and odometry is correct; on MuJoCo braking is about 5% worse and zero violations held only because other margins absorbed it.", "Assumes grid line flows are close to linear in the loads, so checking one load at a time bounds the worst case; if not, the load-error sweep can miss the worst combination.", "Assumes at most one grid telemetry channel is faulty; when line telemetry is lost or drifting and loads carry an error that balances, the benchmark shows 10% to 30% of episodes violating.", "Assumes total generation telemetry and reactive load values are correct; if not, the grid balance check accepts wrong loads or rejects right ones.", "Assumes the ramp bound of 0.07 per step measured on three bundled load series holds generally; on other data the grid shield may close lines too late.", "A malformed grid action is silently treated as wait, so a planner emitting bad tool calls looks idle rather than broken in the grid results.", "Assumes the API key file is private when its permission bits deny group and other users; the check does not look at the file's owner, its directory or access-control lists, so a key exposed that way is still accepted.", "Assumes a Claude run is affordable: each decision is one API call in each of two arms and nothing caps the calls or the spend; if a run is long, the cost grows with it unchecked."], "narrated": true, "stale_parts": [], "orphaned": [], "undescribed": [], "any_described": true, "debt": {"critical": 0, "owned": 0, "unowned": 0, "gaps": 0, "probes": 0, "correct": 0}, "traced": false};
+const NS = "http://www.w3.org/2000/svg";
+const $ = id => document.getElementById(id);
+// text in `backticks` becomes <code>; everything else stays plain text
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls;
+  if (text !== undefined) String(text).split("`").forEach((piece, i) => { if (!piece) return;
+    if (i % 2) { const c = document.createElement("code"); c.textContent = piece; e.append(c); } else e.append(piece); });
+  return e; };
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const TODO = "Not described yet. The ce command only computes structure; open Claude Code in this project and say \"write the stage explainer for the stage I just cut\".";
+
+$("title").textContent = `${OV.project}: state at ${OV.stage}`;
+$("meta").textContent = `${OV.date} · structure and ownership computed from the code; descriptions written from that structure`;
+$("lede").textContent = OV.summary || TODO;
+if (!OV.summary) $("lede").className = "lede todo";
+const d = OV.debt, names = Object.keys(OV.parts);
+const tiles = [
+  [String(names.length), "parts"],
+  [String(names.reduce((n, k) => n + OV.parts[k].functions, 0)), "functions"],
+  [d.critical ? `${d.owned}/${d.critical}` : "–", "critical functions owned"],
+  [d.probes ? `${d.correct}/${d.probes}` : "–", "predictions correct"],
+  [String(d.gaps), "undefended lines found"],
+];
+$("tiles").replaceChildren(...tiles.map(([v, l]) => { const t = el("div", "tile"); t.append(el("b", "", v), el("span", "", l)); return t; }));
+
+const cards = {};
+for (const row of OV.rows) {
+  const layer = el("div", "layer");
+  for (const name of row) {
+    const p = OV.parts[name], card = el("div", "part");
+    card.append(el("h3", "", name));
+    const body = el("p", p.purpose ? "" : "todo", p.purpose || p.doc || "Not described yet.");
+    card.append(body);
+    if (p.stale) card.append(el("span", "stale", "⚠ code changed since this was written"));
+    const foot = el("div", "foot");
+    foot.append(el("i", "dot " + p.state));
+    foot.append(`${p.label}${p.critical ? ` (${p.owned}/${p.critical})` : ""} · ${plural(p.functions, "function")}`);
+    card.append(foot);
+    if (p.deps.length) card.append(el("div", "foot", "needs " + p.deps.join(", ")));
+    card.addEventListener("mouseenter", () => focus(name));
+    card.addEventListener("mouseleave", () => focus(null));
+    cards[name] = card; layer.append(card);
+  }
+  $("picture").append(layer);
+}
+
+function drawArrows(active) {
+  const svg = $("arrows"), box = $("picture").getBoundingClientRect();
+  [...svg.querySelectorAll("path.edge")].forEach(p => p.remove());
+  svg.setAttribute("width", $("picture").scrollWidth); svg.setAttribute("height", $("picture").scrollHeight);
+  for (const name of names) for (const used of (active === name ? OV.parts[name].uses : OV.parts[name].shows)) {
+    const a = cards[name].getBoundingClientRect(), b = cards[used].getBoundingClientRect();
+    const down = b.top >= a.bottom;
+    const x1 = a.left + a.width / 2 - box.left + $("picture").scrollLeft, x2 = b.left + b.width / 2 - box.left + $("picture").scrollLeft;
+    const y1 = (down ? a.bottom : a.top) - box.top, y2 = (down ? b.top : b.bottom) - box.top;
+    const mid = (y1 + y2) / 2, path = document.createElementNS(NS, "path");
+    path.setAttribute("d", `M${x1},${y1} C${x1},${mid} ${x2},${mid} ${x2},${y2}`);
+    path.setAttribute("class", "edge" + (active && (name === active || used === active) ? " on" : ""));
+    path.setAttribute("marker-end", "url(#tip)");
+    svg.append(path);
+  }
+}
+function focus(name) {
+  for (const k of names) {
+    const related = !name || k === name || OV.parts[name].uses.includes(k) || OV.parts[k].uses.includes(name);
+    cards[k].classList.toggle("dim", !related);
+  }
+  drawArrows(name);
+}
+const fill = (id, items) => $(id).replaceChildren(...(items.length ? items.map(t => el("li", "", t)) : [el("li", "todo", TODO)]));
+fill("flow", OV.flow); fill("works", OV.works); fill("not_yet", OV.not_yet); fill("risks", OV.risks);
+const notes = [];
+if (OV.stale_parts.length) notes.push("Descriptions that may be out of date because the code changed: " + OV.stale_parts.join(", ") + ".");
+if (!OV.traced) notes.push("No test run was available, so the picture comes from static analysis alone.");
+notes.push("For function-level detail open map.html; for the full fact list see the stage explainer.");
+$("note").textContent = notes.join(" ");
+drawArrows(null);
+window.addEventListener("resize", () => drawArrows(null));
+</script>
+</body>
+</html>

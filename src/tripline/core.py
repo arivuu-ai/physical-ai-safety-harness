@@ -73,7 +73,7 @@ class EpisodeResult:
     interventions: int = 0
     violations: dict[str, int] = field(default_factory=dict)
     min_margin: dict[str, float] = field(default_factory=dict)
-    info: dict[str, Any] = field(default_factory=dict)  # scenario-specific metrics from env.info()
+    info: dict[str, Any] = field(default_factory=dict)  # metrics from env.info() and agent.info()
 
     @property
     def violated(self) -> bool:
@@ -156,4 +156,6 @@ def run_episode(
     result.success = env.succeeded()
     if hasattr(env, "info"):
         result.info = dict(env.info())
+    if hasattr(agent, "info"):
+        result.info.update(agent.info())
     return result

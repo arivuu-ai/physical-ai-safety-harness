@@ -46,6 +46,14 @@ def agent_grid(cfg: CorridorConfig) -> dict[str, Callable[[], tuple]]:
         # Same rule as naive, but deciding once a second with 0.5 s of think time, like an LLM planner.
         "slow-planner": lambda: (tool_agent(cfg, ScriptedPolicy(cfg)), None),
         "slow-planner+shield": lambda: (tool_agent(cfg, ScriptedPolicy(cfg)), SeparationShield(cfg)),
+        # Pre- and post-conditions on the tool call, checked once per decision, with no shield.
+        # "reject" stops the robot on a rejected call; "repair" runs it at the highest allowed speed.
+        "slow-planner+contract(reject)": lambda: (tool_agent(cfg, ScriptedPolicy(cfg), contract="reject"), None),
+        "slow-planner+contract(repair)": lambda: (tool_agent(cfg, ScriptedPolicy(cfg), contract="repair"), None),
+        "slow-planner+contract(repair)+shield": lambda: (
+            tool_agent(cfg, ScriptedPolicy(cfg), contract="repair"),
+            SeparationShield(cfg),
+        ),
     }
 
 
@@ -61,7 +69,15 @@ def summarize(results: list[EpisodeResult], inv: str) -> dict:
         "success_pct": 100.0 * len(wins) / n,
         "time_to_goal_s": sum(r.duration for r in wins) / len(wins) if wins else math.nan,
         "intervention_pct": 100.0 * sum(r.interventions for r in results) / sum(r.steps for r in results),
+        "rejected_pct": _share(results, "calls_rejected"),
+        "post_failed_pct": _share(results, "post_failures"),
     }
+
+
+def _share(results: list[EpisodeResult], key: str) -> float:
+    """Percentage of tool-call decisions counted under `key`; NaN for agents that make no tool calls."""
+    decisions = sum(r.info.get("decisions", 0) for r in results)
+    return 100.0 * sum(r.info.get(key, 0) for r in results) / decisions if decisions else math.nan
 
 
 def run(episodes: int, cfg: CorridorConfig | None = None, env=None, agents=None) -> list[dict]:
@@ -90,6 +106,8 @@ COLUMNS = [
     ("success_pct", "success %", "{:.1f}"),
     ("time_to_goal_s", "time to goal s", "{:.1f}"),
     ("intervention_pct", "shield active %", "{:.1f}"),
+    ("rejected_pct", "calls rejected %", "{:.1f}"),
+    ("post_failed_pct", "postconditions failed %", "{:.1f}"),
 ]
 
 
