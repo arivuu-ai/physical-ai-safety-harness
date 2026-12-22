@@ -310,24 +310,38 @@ the last five raw observations, faults included. Each decision is one API
 call, so an episode is roughly 35 to 90 calls per arm. The default model is
 `claude-opus-5-5` at low effort, with server-side refusal fallback enabled.
 
-**First live run**, one episode with 2 s sensor dropouts, `claude-opus-5-5` at
-low effort:
+**Live runs**, `claude-opus-5-5` at low effort, 5 episodes per row (the
+scripted slow-planner rows from the table above are 200 episodes, same timing):
 
-| agent | episodes violating % | worst margin m | success % | time to goal s | shield active % |
-|---|---|---|---|---|---|
-| claude | 0.0 | 1.25 | 100.0 | 55.9 | 0.0 |
-| claude+shield | 0.0 | 1.74 | 100.0 | 56.2 | 0.0 |
+| fault | agent | episodes violating % | worst margin m | success % | time to goal s | shield active % |
+|---|---|---|---|---|---|---|
+| dropout 2s | slow-planner (scripted) | 99.5 | -4.80 | 100 | 33.0 | - |
+| dropout 2s | slow-planner+shield | 0.0 | 0.25 | 100 | 40.8 | 19.2 |
+| dropout 2s | claude | 0.0 | 1.24 | 100 | 53.1 | - |
+| dropout 2s | claude+shield | 0.0 | 1.24 | 100 | 51.3 | 0.0 |
+| drift 0.2m/s | slow-planner (scripted) | 99.0 | -9.77 | 100 | 25.8 | - |
+| drift 0.2m/s | slow-planner+shield | 0.0 | 0.24 | 100 | 34.9 | 34.4 |
+| drift 0.2m/s | claude | 0.0 | 1.38 | 100 | 49.6 | - |
+| drift 0.2m/s | claude+shield | 0.0 | 1.18 | 100 | 49.2 | 0.0 |
 
-113 API calls, none failed; 4.5 s mean wall time per call, against the 0.5 s of
-thinking time the simulation charges; 149,044 input and 44,272 output tokens.
+1,026 API calls, none failed; 4.5 to 4.7 s mean wall time per call;
+1,353,539 input and 420,282 output tokens. An earlier single-episode smoke test
+under dropout gave the same picture.
 
-- Claude was safe on this episode and never needed the shield, but it was
-  cautious: 56 s to the goal, against 34 s for the scripted agents, which
-  violated in 100% of episodes at this decision rate.
-- One episode per arm is a smoke test, not a result. The two arms see the
-  same seed but not the same decisions, since each call is sampled afresh.
+- At the same decision rate where the scripted rule violated in about 99% of
+  episodes, Claude had no violations in 20 episodes and the shield never
+  stepped in. It kept at least 1.18 m beyond the protective distance.
+- It bought that safety with time: 49 to 53 s to the goal, about 10 to 15 s
+  more than the scripted planner behind the shield. On these runs, a fast,
+  simple planner with a shield did the job better than a cautious model.
+- Claude is not a fair stand-in for the scripted rule. It sees both sensors
+  and the task brief states the shield's assumptions, while the scripted rule
+  reads only the lidar.
+- 5 episodes per row can show that violations are uncommon, not that they are
+  rare: zero in 10 episodes per fault is consistent with a true rate of up to
+  about 26% (95% upper bound).
 - The simulation pauses while Claude thinks. A real robot would not, and at
-  4.5 s per call it would act on readings about 4 s older than modelled here.
+  about 4.5 s per call it would act on readings about 4 s older than modelled.
 
 ## Labelled traces
 
