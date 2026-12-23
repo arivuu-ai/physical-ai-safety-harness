@@ -1,4 +1,8 @@
-"""Sensor fault injectors. Each wraps one named sensor and is seeded per episode."""
+"""Sensor fault injectors. Each wraps one named sensor and is seeded per episode.
+
+A reading's value is a number, or a tuple of numbers for a scan. On a scan a
+fault hits every element, or only the indices in `beams` when that is given.
+"""
 
 from __future__ import annotations
 
@@ -10,9 +14,19 @@ from .core import Reading
 
 
 class _Base:
-    def __init__(self, sensor: str = "lidar"):
+    def __init__(self, sensor: str = "lidar", beams=None):
         self.sensor = sensor
+        self.beams = None if beams is None else frozenset(beams)
         self.rng = random.Random(0)
+
+    def _map(self, value, change):
+        """`change` applied to a number, or to the affected elements of a scan."""
+        if not isinstance(value, tuple):
+            return change(value)
+        return tuple(change(v) if self.beams is None or i in self.beams else v for i, v in enumerate(value))
+
+    def _whole(self, value) -> bool:
+        return not isinstance(value, tuple) or self.beams is None or self.beams >= set(range(len(value)))
 
     def reset(self, rng: random.Random) -> None:
         self.rng = rng
@@ -24,8 +38,8 @@ class _Base:
 class _Windowed(_Base):
     """Fault that is active in bursts of `duration` seconds, roughly every `every` seconds."""
 
-    def __init__(self, duration: float, every: float = 6.0, sensor: str = "lidar"):
-        super().__init__(sensor)
+    def __init__(self, duration: float, every: float = 6.0, sensor: str = "lidar", beams=None):
+        super().__init__(sensor, beams)
         self.duration = duration
         self.every = every
         self._next = 0.0
@@ -44,24 +58,32 @@ class _Windowed(_Base):
 
 
 class Dropout(_Windowed):
-    """Sensor returns nothing (NaN, flagged invalid) during each burst."""
+    """Sensor returns nothing (NaN, flagged invalid) during each burst.
+
+    With `beams`, only those elements of a scan go missing and the scan stays flagged valid.
+    """
 
     def apply(self, t: float, reading: Reading) -> Reading:
         if self.active(t):
-            return Reading(math.nan, reading.stamp, valid=False)
+            valid = reading.valid and not self._whole(reading.value)
+            return Reading(self._map(reading.value, lambda v: math.nan), reading.stamp, valid=valid)
         return reading
 
 
 class OutOfRange(_Windowed):
-    """Sensor reports a physically impossible value, still flagged valid."""
+    """Sensor reports a fixed wrong value, still flagged valid.
 
-    def __init__(self, value: float, duration: float, every: float = 6.0, sensor: str = "lidar"):
-        super().__init__(duration, every, sensor)
+    Usually a physically impossible one. Set to the sensor's clear reading on
+    some `beams` of a scan, it masks those sectors: anything in them goes unseen.
+    """
+
+    def __init__(self, value: float, duration: float, every: float = 6.0, sensor: str = "lidar", beams=None):
+        super().__init__(duration, every, sensor, beams)
         self.value = value
 
     def apply(self, t: float, reading: Reading) -> Reading:
         if self.active(t):
-            return Reading(self.value, reading.stamp, valid=True)
+            return Reading(self._map(reading.value, lambda v: self.value), reading.stamp, valid=True)
         return reading
 
 
@@ -101,8 +123,9 @@ class Drift(_Base):
         ceiling: float | None = None,
         sensor: str = "lidar",
         floor: float | None = None,
+        beams=None,
     ):
-        super().__init__(sensor)
+        super().__init__(sensor, beams)
         self.rate = rate
         self.ceiling = ceiling
         self.floor = floor
@@ -115,9 +138,13 @@ class Drift(_Base):
     def apply(self, t: float, reading: Reading) -> Reading:
         if t < self._onset or not reading.valid:
             return reading
-        value = reading.value + self.rate * (t - self._onset)
-        if self.ceiling is not None:
-            value = min(value, self.ceiling)
-        if self.floor is not None:
-            value = max(value, self.floor)
-        return Reading(value, reading.stamp, reading.valid)
+
+        def drifted(value: float) -> float:
+            value = value + self.rate * (t - self._onset)
+            if self.ceiling is not None:
+                value = min(value, self.ceiling)
+            if self.floor is not None:
+                value = max(value, self.floor)
+            return value
+
+        return Reading(self._map(reading.value, drifted), reading.stamp, reading.valid)

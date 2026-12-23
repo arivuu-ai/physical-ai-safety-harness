@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 40 tests, ~4 s (72 with the grid and mujoco extras installed, ~2.5 min)
+python -m pytest -q                                   # 65 tests, ~30 s (97 with the grid and mujoco extras installed, ~3 min)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -27,9 +27,10 @@ invariants are always scored against ground truth  <-------------+
 | Piece | File | Role |
 |---|---|---|
 | Episode loop, `Reading`, `Invariant` | `src/tripline/core.py` | Domain-agnostic. Any env, agent, shield or fault that fits the protocols plugs in. |
-| Fault injectors | `src/tripline/faults.py` | `Dropout`, `Drift`, `LatencySpike`, `OutOfRange`, seeded per episode. |
+| Fault injectors | `src/tripline/faults.py` | `Dropout`, `Drift`, `LatencySpike`, `OutOfRange`, seeded per episode. Each works on a single reading or on a scan, whole or by sector. |
 | Corridor scenario | `src/tripline/envs/corridor.py` | Environment, invariant, baseline agents, the shield, and the `set_speed` tool. |
 | Tool-calling adapters | `src/tripline/agents.py` | `ToolAgent` wraps any policy that returns a tool call and checks each tool's pre- and post-conditions; `Periodic` models a planner that decides rarely and slowly. |
+| Factory-floor scenario | `src/tripline/envs/floor.py`, `src/tripline/bench_floor.py` | The corridor in 2-D: a robot that steers along a route, people from any side, two sector scanners, the `drive` tool. |
 | Physics corridor | `src/tripline/envs/corridor_mujoco.py`, `src/tripline/bench_mujoco.py` | The corridor scenario on MuJoCo. Optional; needs `mujoco`. |
 | Grid scenario | `src/tripline/envs/grid.py`, `src/tripline/bench_grid.py` | Second domain, on Grid2Op. Optional; needs `grid2op`. |
 | Trace export | `src/tripline/trace.py` | Writes every control step as a labelled JSON line. |
@@ -210,6 +211,77 @@ most 0.6 s more.
 Limits: the robot drives in a straight line (a heading controller holds the
 centre line), people are kinematic capsules, and both range sensors share one
 ray.
+
+## The corridor in 2-D: factory floor
+
+```bash
+PYTHONPATH=src python -m tripline.bench_floor --episodes 200   # ~15 min on one core
+```
+
+The robot is a disc that drives a 52 m route of waypoints across an open
+24 m by 16 m floor, and it can steer. Up to three people at a time walk in
+from the edges, cross or stand on the route for a few seconds, and walk off,
+so they approach from any side. The agent has one skill-level tool,
+`drive(speed, heading)`, over a speed controller and a heading-hold controller.
+
+**Sensors.** Two scanners, lidar (±0.03 m) and sonar (±0.15 m). Each reports
+the clearance to the nearest person in 24 sectors of 15° around the robot,
+like a dense scan min-pooled into sectors. Position, heading and speed are
+taken as correct.
+
+**Invariant:** the robot is stopped whenever a person is within 1.0 m of its
+hull, in any direction.
+
+**Shield.** A person can close on the robot from any side at up to their top
+speed plus the robot's own, whatever its heading. So the corridor argument
+holds with the nearest clearance over all sectors in place of the distance
+ahead, and `FloorShield` is the corridor shield applied to that value. It
+caps speed and never steers. A scan with any missing or impossible sector is
+set aside as a whole, because that sector could hold the nearest person.
+
+**Faults.** The corridor's nine, applied to the whole lidar scan, and two on
+the front seven sectors only (within 45° of dead ahead): "front blind" drops
+them, and "front masked" makes them read clear, a plausible value that no
+range check can catch.
+
+200 seeded episodes per row. Time to goal is over the episodes that finished.
+
+| fault | naive, episodes violating % | naive+shield, violating % | naive+shield, worst margin m | naive+shield, time to goal s | slow planner, violating % | slow planner+shield, violating % | slow planner+shield, time s | slow planner+contract, violating % | slow planner+contract, time s |
+|---|---|---|---|---|---|---|---|---|---|
+| none | 0.0 | 0.0 | 0.71 | 46.9 | 56.5 | 0.0 | 57.4 | 0.0 | 101.0 |
+| dropout 0.5s | 0.0 | 0.0 | 0.39 | 46.6 | 58.0 | 0.0 | 59.2 | 0.0 | 101.3 |
+| dropout 2s | 20.5 | 0.0 | 0.31 | 47.1 | 60.5 | 0.0 | 60.8 | 0.0 | 101.4 |
+| drift 0.05m/s | 34.0 | 0.0 | 0.28 | 44.9 | 63.5 | 0.0 | 53.1 | 0.0 | 102.2 |
+| drift 0.2m/s | 55.5 | 0.0 | 0.29 | 45.7 | 64.5 | 0.0 | 47.8 | 0.0 | 102.0 |
+| latency 0.2s | 0.0 | 0.0 | 0.43 | 47.3 | 58.0 | 0.0 | 57.9 | 0.0 | 105.7 |
+| latency 0.8s | 18.0 | 0.0 | 0.32 | 47.9 | 62.0 | 0.0 | 58.1 | 0.0 | 123.5 |
+| out-of-range 0.3s | 44.5 | 0.0 | 0.38 | 46.4 | 57.5 | 0.0 | 57.9 | 0.0 | 101.9 |
+| out-of-range 1.5s | 51.0 | 0.0 | 0.32 | 46.3 | 60.5 | 0.0 | 55.2 | 0.0 | 101.5 |
+| front blind 2s | 13.0 | 0.0 | 0.37 | 46.9 | 60.0 | 0.0 | 57.5 | 0.0 | 101.7 |
+| front masked 2s | 18.5 | 0.0 | 0.36 | 46.8 | 60.5 | 0.0 | 57.3 | 0.0 | 101.7 |
+
+- The shield had no violations in any row, for either planner, and every
+  shielded episode finished the route. Behind the naive navigator it cost at
+  most 9.3 s (fast drift) and under 2 s in seven of the eleven settings.
+- The once-a-second planner violates in 56% to 65% of episodes with no fault
+  at all, as in the corridor: it commits to a speed for a second on a reading
+  half a second old.
+- The tool contract also had no violations, but it roughly doubles the trip:
+  101 to 124 s against 48 to 61 s for the shield, and up to 1.5% of its
+  episodes ran out of the 240 s allowed. It rejects and repairs 53%
+  to 75% of calls. In the corridor the same contract cost about 10 s. Here a
+  person anywhere within about 5 m limits a speed that must be safe to hold
+  for a whole second, and with three people on the floor that is most of the
+  time. A check that runs every 50 ms can release the robot as soon as the
+  person has passed.
+- The worst margin of -0.70 m in unshielded rows is the simulator's floor:
+  people keep 0.3 m from the hull.
+
+Limits: the floor is open, with no walls, shelves, occlusion or other
+vehicles. The shield ignores direction, so a person walking away behind the
+robot slows it as much as one ahead. Each fault hits lidar only. This scenario
+has not been run on MuJoCo or with Claude as the planner; `tripline.llm
+--scenario floor` exists and is tested against a scripted policy.
 
 ## Second scenario: grid operator
 
@@ -428,6 +500,7 @@ under dropout gave the same picture.
 
 ```bash
 PYTHONPATH=src python -m tripline.trace --fault "drift 0.2m/s" --agent naive --episodes 5 --out traces.jsonl
+PYTHONPATH=src python -m tripline.trace --scenario floor --fault "front masked 2s" --out floor.jsonl
 ```
 
 Each line is one control step: what the agent saw (faults included), what it
@@ -436,8 +509,9 @@ invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 
 ## Not built yet
 
-- A 2-D robot scenario with steering and a lidar fan; both corridor versions
-  drive in a straight line.
+- Static obstacles, occlusion and other vehicles on the factory floor; it is open, with people only.
+- A shield that uses direction. The floor shield treats a person behind the robot like one ahead.
+- The factory floor on MuJoCo physics, and a live Claude run on it.
 - A live run of Claude as the grid operator; the path exists and is tested against a stand-in client.
 - A declarative spec language; invariants are Python functions.
 

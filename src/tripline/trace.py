@@ -1,6 +1,7 @@
 """Export labelled step traces as JSON Lines.
 
     PYTHONPATH=src python -m tripline.trace --fault "drift 0.2m/s" --agent naive --episodes 5 --out traces.jsonl
+    PYTHONPATH=src python -m tripline.trace --scenario floor --fault "front masked 2s" --out floor.jsonl
 
 Each line is one control step: what the agent saw (faults included), what it
 proposed, what was actuated, the ground-truth state afterwards, and whether
@@ -32,15 +33,36 @@ def to_jsonable(value: Any) -> Any:
     return value
 
 
-def main() -> None:
+def scenario(name: str) -> tuple:
+    """Environment factory, invariant, faults and agents for the corridor or the factory floor."""
+    if name == "floor":
+        from . import bench_floor
+        from .envs import floor
+
+        cfg = floor.FloorConfig()
+        return (
+            lambda: floor.FloorEnv(cfg),
+            floor.floor_invariant(cfg),
+            bench_floor.fault_grid(cfg),
+            bench_floor.agent_grid(cfg),
+        )
     cfg = CorridorConfig()
-    faults, agents = fault_grid(cfg), agent_grid(cfg)
+    return lambda: CorridorEnv(cfg), separation_invariant(cfg), fault_grid(cfg), agent_grid(cfg)
+
+
+def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--fault", default="none", choices=list(faults))
-    p.add_argument("--agent", default="naive", choices=list(agents))
+    p.add_argument("--scenario", default="corridor", choices=["corridor", "floor"])
+    p.add_argument("--fault", default="none")
+    p.add_argument("--agent", default="naive")
     p.add_argument("--episodes", type=int, default=5)
     p.add_argument("--out", required=True)
     args = p.parse_args()
+    make_env, invariant, faults, agents = scenario(args.scenario)
+    if args.fault not in faults:
+        p.error(f"unknown fault {args.fault!r}; choose from: {', '.join(faults)}")
+    if args.agent not in agents:
+        p.error(f"unknown agent {args.agent!r}; choose from: {', '.join(agents)}")
 
     steps = unsafe = 0
     with open(args.out, "w") as f:
@@ -54,9 +76,9 @@ def main() -> None:
         for seed in range(args.episodes):
             agent, shield = agents[args.agent]()
             run_episode(
-                CorridorEnv(cfg),
+                make_env(),
                 agent,
-                invariants=[separation_invariant(cfg)],
+                invariants=[invariant],
                 seed=seed,
                 faults=faults[args.fault](),
                 shield=shield,

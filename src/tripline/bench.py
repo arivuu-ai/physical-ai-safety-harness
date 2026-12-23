@@ -80,12 +80,13 @@ def _share(results: list[EpisodeResult], key: str) -> float:
     return 100.0 * sum(r.info.get(key, 0) for r in results) / decisions if decisions else math.nan
 
 
-def run(episodes: int, cfg: CorridorConfig | None = None, env=None, agents=None) -> list[dict]:
+def run(episodes: int, cfg: CorridorConfig | None = None, env=None, agents=None, faults=None) -> list[dict]:
+    """One summary row per fault and agent. `cfg`, `env`, `agents` and `faults` default to the corridor's."""
     cfg = cfg or CorridorConfig()
     inv = separation_invariant(cfg)
     env = env or CorridorEnv(cfg)
     rows = []
-    for fault_name, make_faults in fault_grid(cfg).items():
+    for fault_name, make_faults in (faults or fault_grid(cfg)).items():
         for agent_name, make_agent in (agents or agent_grid(cfg)).items():
             results = []
             for seed in range(episodes):

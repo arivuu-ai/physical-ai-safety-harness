@@ -140,6 +140,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1rem; }
 <section>
   <h2>The same robot on MuJoCo physics</h2>
   <p>The corridor scenario also runs on a MuJoCo model: a differential-drive base with wheel-ground contact and ray-cast range sensors. The simulated robot needs about 5% more distance to stop than the shield assumes. Over 60 episodes per fault setting the unchanged shield still had no violations, with at least 0.32 m to spare, where the unshielded agent violated in up to 100% of episodes. A shield calibrated to the measured braking kept at least 0.43 m under faults and cost at most 0.6 s more.</p>
+  <p>A 2-D version puts a steering robot on an open factory floor, with people approaching from any side and two scanners that each report clearance in 24 sectors. The same shield, applied to the nearest sector, had no violations over 200 episodes in each of eleven fault settings, including front sectors that go blind or falsely read clear, and cost the naive navigator at most 9.3 s on a 47 s trip. A tool contract checked once a second was also free of violations but roughly doubled the trip, to 101–124 s against 48–61 s for the shield.</p>
   <p class="note">The uncalibrated result is luck in the margins, since one of its assumptions is false on this robot. Checking a shield's assumptions against the plant is part of what the harness is for.</p>
 </section>
 
@@ -182,7 +183,7 @@ footer { border-top: 1px solid var(--rule); padding-top: 1rem; }
       <ul>
         <li>No proof of safety, and no guarantee once an assumption breaks, for example two faulty sensors.</li>
         <li>This is a pre-deployment evaluation tool, not a safety-rated controller.</li>
-        <li>Both robot scenarios drive in a straight line; there is no steering or 2-D navigation.</li>
+        <li>The 2-D factory floor is open: no walls, shelves, occlusion or other vehicles, and its shield ignores direction.</li>
         <li>The grid shield's ramp bound was measured on the same data the benchmark runs on, and its worst-case study sweep assumes line flows are close to linear in the loads.</li>
       </ul>
     </div>
@@ -212,9 +213,9 @@ footer { border-top: 1px solid var(--rule); padding-top: 1rem; }
 <section>
   <h2>Status</h2>
   <ul>
-    <li><strong>Working:</strong> the harness core, four fault injectors, the corridor scenario (kinematic and MuJoCo), the grid scenario, their shields, the tool-calling adapter, trace export, pre- and post-conditions on tool calls, a tool-calling grid operator, and 72 tests.</li>
+    <li><strong>Working:</strong> the harness core, four fault injectors, the corridor scenario (kinematic and MuJoCo), the grid scenario, their shields, a 2-D factory-floor scenario with steering, the tool-calling adapter, trace export, pre- and post-conditions on tool calls, a tool-calling grid operator, and 97 tests.</li>
     <li><strong>Run live:</strong> a language-model planner (Claude Opus 5.5) behind the tool-calling adapter, 5 episodes per arm under sensor dropout and under drift. At the decision rate where a scripted rule violated in about 99% of episodes, Claude had none and never needed the shield, but took 49 to 53 s to the goal against 35 to 41 s for the shielded scripted planner, at about 4.5 s per call. Twenty episodes show violations are uncommon, not rare.</li>
-    <li><strong>Not built:</strong> a 2-D robot scenario with steering and a declarative specification language.</li>
+    <li><strong>Not built:</strong> static obstacles and occlusion on the factory floor, and a declarative specification language.</li>
   </ul>
 </section>
 

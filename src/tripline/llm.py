@@ -1,7 +1,8 @@
-"""Claude as the planner, in the corridor or the grid scenario.
+"""Claude as the planner, in the corridor, the factory floor or the grid scenario.
 
     pip install anthropic
     PYTHONPATH=src python -m tripline.llm --episodes 1 --fault "dropout 2s"
+    PYTHONPATH=src python -m tripline.llm --scenario floor --episodes 1 --fault "front masked 2s"
     PYTHONPATH=src python -m tripline.llm --scenario grid --episodes 1 --fault "load drift -0.1 MW/step"
 
 The API key is read from a private file, ~/.config/tripline/anthropic_api_key
@@ -9,8 +10,8 @@ by default (see --key-file), not from ANTHROPIC_API_KEY. Keeping the key out
 of the shell environment stops other tools, such as Claude Code, from billing
 their own usage to it.
 
-Every decision is one API call, so a run costs money. Corridor: roughly one call
-per simulated second, per episode, per arm (unshielded and shielded). Grid: one
+Every decision is one API call, so a run costs money. Corridor and floor: roughly
+one call per simulated second, per episode, per arm (unshielded and shielded). Grid: one
 call per 5-minute step while an outage is requested or running, which is
 about 150 to 250 calls per one-day episode, per arm.
 """
@@ -149,6 +150,23 @@ def corridor_setup(args) -> dict:
     }
 
 
+def floor_setup(args) -> dict:
+    from . import bench_floor
+    from .envs import floor
+
+    cfg = floor.FloorConfig()
+    return {
+        "faults": bench_floor.fault_grid(cfg),
+        "brief": floor.describe_task(cfg, args.period, args.think),
+        "invariant": floor.floor_invariant(cfg),
+        "env": lambda: floor.FloorEnv(cfg),
+        "agent": lambda policy: floor.tool_agent(cfg, policy, args.period, args.think),
+        "shield": lambda: floor.FloorShield(cfg),
+        "summarize": summarize,
+        "columns": None,
+    }
+
+
 def grid_setup(args) -> dict:
     from . import bench_grid
     from .envs import grid
@@ -167,19 +185,22 @@ def grid_setup(args) -> dict:
     }
 
 
+SETUPS = {"corridor": corridor_setup, "floor": floor_setup, "grid": grid_setup}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--scenario", default="corridor", choices=["corridor", "grid"])
+    p.add_argument("--scenario", default="corridor", choices=list(SETUPS))
     p.add_argument("--episodes", type=int, default=1)
     p.add_argument("--fault", default=None, help="fault name from the scenario's benchmark; default: dropout 2s or none")
     p.add_argument("--model", default="claude-opus-5-5")
     p.add_argument("--effort", default="low")
-    p.add_argument("--period", type=float, default=1.0, help="corridor: seconds between decisions")
-    p.add_argument("--think", type=float, default=0.5, help="corridor: simulated seconds from observation to action")
+    p.add_argument("--period", type=float, default=1.0, help="corridor and floor: seconds between decisions")
+    p.add_argument("--think", type=float, default=0.5, help="corridor and floor: simulated seconds from observation to action")
     p.add_argument("--key-file", default=DEFAULT_KEY_FILE, help="private file holding the API key")
     args = p.parse_args()
 
-    setup = grid_setup(args) if args.scenario == "grid" else corridor_setup(args)
+    setup = SETUPS[args.scenario](args)
     fault = args.fault or ("none" if args.scenario == "grid" else "dropout 2s")
     if fault not in setup["faults"]:
         p.error(f"unknown fault {fault!r}; choose from: {', '.join(setup['faults'])}")
