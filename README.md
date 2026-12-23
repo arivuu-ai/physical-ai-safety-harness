@@ -448,3 +448,7 @@ invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 3. Write a second invariant, such as a speed limit near the goal, and a shield or a tool contract for it.
 4. Log safe and unsafe traces and learn the invariant back from them.
 5. Add an actuator fault, such as weak brakes, and check that the speed postcondition reports it.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
