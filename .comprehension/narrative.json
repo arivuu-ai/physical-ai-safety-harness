@@ -10,20 +10,20 @@
       "hash": "54341af9478e"
     },
     "envs": {
-      "purpose": "The four scenarios, each with its environment, invariant, baseline agents, shield and tools with contracts; the floor reuses the corridor's shield on the nearest scan sector.",
-      "hash": "e1e2ca17ac19"
+      "purpose": "The four scenarios, each with its environment, invariant, baseline agents, shield and tools with contracts; the floor adds optional shelves, occlusion and a blind-corner bound.",
+      "hash": "0fb641fbc461"
     },
     "agents": {
       "purpose": "Wraps a tool-calling policy as an agent, checks each tool's pre- and post-conditions, and models a planner that decides rarely and answers late.",
       "hash": "366685b17182"
     },
     "llm": {
-      "purpose": "Makes one Claude API call per decision, for the corridor robot, the floor robot or the grid operator, and compares it with and without the shield.",
-      "hash": "d235ede8b819"
+      "purpose": "Makes one Claude API call per decision, for the corridor robot, the floor robot (open or with shelves) or the grid operator, with and without the shield.",
+      "hash": "4e15ab7143f4"
     },
     "bench": {
-      "purpose": "Runs a fault grid across agents, the corridor's by default, and prints violations, success, time to goal, shield activity and rejected calls.",
-      "hash": "a5915abedbc8"
+      "purpose": "Runs a fault grid across agents, the corridor's by default, scoring extra invariants if given, and prints violations, success, time to goal and rejected calls.",
+      "hash": "fd3e48df509c"
     },
     "bench_grid": {
       "purpose": "Runs telemetry faults on one or both channels across grid operators and prints violations, blackouts and outage time served.",
@@ -34,12 +34,12 @@
       "hash": "e9f511305b8e"
     },
     "trace": {
-      "purpose": "Writes every control step of corridor or floor episodes as a labelled JSON line: what was seen, proposed, actuated and whether it was safe.",
-      "hash": "a82f1671adba"
+      "purpose": "Writes every control step of corridor or floor episodes, open or with shelves, as a labelled JSON line: what was seen, proposed, actuated and whether it was safe.",
+      "hash": "c8351c25a5f5"
     },
     "bench_floor": {
-      "purpose": "Defines the factory-floor faults, including blind and masked front sectors, and its agents, and runs them through the shared benchmark.",
-      "hash": "13e38b4dac2d"
+      "purpose": "Defines the factory-floor layouts (open, aisles, tight lane), faults and agents, and runs them through the shared benchmark.",
+      "hash": "20936733f7e4"
     }
   },
   "flow": [
@@ -51,7 +51,7 @@
     "The benchmark aggregates violations, task outcome and shield activity per fault and agent into a Markdown table."
   ],
   "works": [
-    "The episode loop, the four fault injectors, the tool-calling adapter and its contract checks are covered by the test suite: 97 tests pass with the grid and mujoco extras installed, 65 without.",
+    "The episode loop, the four fault injectors, the tool-calling adapter and its contract checks are covered by the test suite: 122 tests pass with the grid and mujoco extras installed, 90 without.",
     "Corridor scenario: the benchmark was run with 200 seeded episodes per row; the shield had no violations in any of nine fault settings, for the naive agent and for a once-a-second planner.",
     "Tool contracts: a speed precondition checked once per decision kept the slow planner free of violations in all nine fault settings without a shield (200 episodes per row), at 47 to 52 s to goal against 35 to 41 s for the shield.",
     "MuJoCo corridor: the benchmark was run with 60 episodes per row; the shield had no violations, and a test confirms the simulated robot brakes slightly worse than the shield assumes.",
@@ -60,7 +60,9 @@
     "The Claude planner ran live for 20 episodes under dropout and drift (1,026 calls, none failed) with no violations and no shield interventions; its request shape and parsing are also tested against a stand-in client.",
     "Grid tool-calling operator: a scripted policy run through the grid tools and their contracts is safe behind the shield and violates without it under load drift; the Claude command runs the grid end to end against a stand-in client.",
     "Factory-floor scenario: the benchmark was run with 200 seeded episodes per row; the shield had no violations in any of eleven fault settings for the naive navigator and the once-a-second planner, and the tool contract had none either but took 101 to 124 s against 48 to 61 s.",
-    "The tests and CI workflow ran on GitHub for the first time on 23 Dec 2026 and passed on Python 3.10 and 3.12, before the floor scenario was added."
+    "The tests and CI workflow ran on GitHub for the first time on 23 Dec 2026 and passed on Python 3.10 and 3.12, before the floor scenario was added.",
+    "Shelves and blind corners: with 200 episodes per row in two layouts, the shield had no violations of the separation or shelf-contact rule under eleven fault settings and every shielded episode finished; a sweep of 288 timed walk-outs caught the unshielded robot twice in the tight lane and the shielded robot never.",
+    "A test checks, over 30 episodes, that no person comes into view nearer than the blind-corner bound allows and that people stay off the shelf margins, which is what the bound assumes."
   ],
   "not_yet": [
     "The Claude planner has been run on only 5 episodes per arm under two faults, too few to show violations are rare, and the simulation pauses while it thinks.",
@@ -68,8 +70,9 @@
     "No test runs the three benchmark entry points or the llm command; the benchmarks were only run by hand, and no run of the llm command since it began reading the key from a file is recorded.",
     "Postconditions on the corridor tool are tested only against hand-made observations; no actuator fault exists to make one fail in a run.",
     "Claude has not been run live as the grid operator, and trace export does not cover the grid scenario.",
-    "The factory floor is open: no walls, shelves, occlusion or other vehicles, and it has not been run on MuJoCo or with Claude as the planner.",
-    "The floor shield ignores direction, so a person walking away behind the robot slows it as much as one ahead."
+    "The floor shield ignores direction, so a person walking away behind the robot slows it as much as one ahead.",
+    "Among shelves the once-a-second tool contract never passes the first blind corner (0% of episodes finish); nothing built yet lets a slow planner drive there without the shield.",
+    "The floor has no other vehicles, treats a half-hidden person as seen, and has not been run on MuJoCo or with Claude as the planner."
   ],
   "risks": [
     "Assumes at most one sensor channel is faulty at a time; if both corridor range sensors or both grid telemetry channels are wrong together, the shields can pass unsafe actions.",
@@ -81,6 +84,7 @@
     "A malformed grid action is silently treated as wait, so a planner emitting bad tool calls looks idle rather than broken in the grid results.",
     "Assumes the API key file is private when its permission bits deny group and other users; the check does not look at the file's owner, its directory or access-control lists, so a key exposed that way is still accepted.",
     "Assumes a Claude run is affordable: each decision is one API call in each of two arms and nothing caps the calls or the spend; if a run is long, the cost grows with it unchecked.",
-    "Assumes the floor robot's position, heading and speed are correct and that people enter beyond scanner range; a localization error or a person stepping out from behind an obstacle is not modelled, and the shield's bound would not cover it."
+    "Assumes the shelf map and the robot's position are exact and that people keep 0.3 m from shelf faces; if the robot is misplaced or someone hugs a rack, a person can come into view nearer than the blind-corner bound and the shield's guarantee does not cover it.",
+    "Assumes a stop near a blind corner is acceptable; closer than about 1.1 m to a corner the fixed 1.0 m rule leaves no allowed speed, so a robot that stops there is stranded until someone moves it."
   ]
 }

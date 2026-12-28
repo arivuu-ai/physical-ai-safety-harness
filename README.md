@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 65 tests, ~30 s (97 with the grid and mujoco extras installed, ~3 min)
+python -m pytest -q                                   # 90 tests, ~1.5 min (122 with the grid and mujoco extras installed, ~6.5 min)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -30,7 +30,7 @@ invariants are always scored against ground truth  <-------------+
 | Fault injectors | `src/tripline/faults.py` | `Dropout`, `Drift`, `LatencySpike`, `OutOfRange`, seeded per episode. Each works on a single reading or on a scan, whole or by sector. |
 | Corridor scenario | `src/tripline/envs/corridor.py` | Environment, invariant, baseline agents, the shield, and the `set_speed` tool. |
 | Tool-calling adapters | `src/tripline/agents.py` | `ToolAgent` wraps any policy that returns a tool call and checks each tool's pre- and post-conditions; `Periodic` models a planner that decides rarely and slowly. |
-| Factory-floor scenario | `src/tripline/envs/floor.py`, `src/tripline/bench_floor.py` | The corridor in 2-D: a robot that steers along a route, people from any side, two sector scanners, the `drive` tool. |
+| Factory-floor scenario | `src/tripline/envs/floor.py`, `src/tripline/bench_floor.py` | The corridor in 2-D: a robot that steers along a route, people from any side, two sector scanners, the `drive` tool. Optional shelving blocks add occlusion and blind corners. |
 | Physics corridor | `src/tripline/envs/corridor_mujoco.py`, `src/tripline/bench_mujoco.py` | The corridor scenario on MuJoCo. Optional; needs `mujoco`. |
 | Grid scenario | `src/tripline/envs/grid.py`, `src/tripline/bench_grid.py` | Second domain, on Grid2Op. Optional; needs `grid2op`. |
 | Trace export | `src/tripline/trace.py` | Writes every control step as a labelled JSON line. |
@@ -277,11 +277,91 @@ range check can catch.
 - The worst margin of -0.70 m in unshielded rows is the simulator's floor:
   people keep 0.3 m from the hull.
 
-Limits: the floor is open, with no walls, shelves, occlusion or other
-vehicles. The shield ignores direction, so a person walking away behind the
+Limits of the open floor: no walls, shelves or occlusion (the next section adds
+them) and no other vehicles. The shield ignores direction, so a person walking away behind the
 robot slows it as much as one ahead. Each fault hits lidar only. This scenario
 has not been run on MuJoCo or with Claude as the planner; `tripline.llm
 --scenario floor` exists and is tested against a scripted policy.
+
+### Shelves and blind corners
+
+```bash
+PYTHONPATH=src python -m tripline.bench_floor --layout aisles --episodes 200   # route down the middle of 5 m aisles
+PYTHONPATH=src python -m tripline.bench_floor --layout tight --episodes 200    # route 1.5 m from the shelf fronts
+```
+
+`aisles_config()` puts three 5 m by 10 m shelving blocks on a 30 m by 20 m
+floor, with 5 m main aisles around them and two 2.5 m cross aisles. People walk
+the aisles and keep 0.3 m from shelf faces. The robot keeps to its lane and
+waits for people rather than steering round them.
+
+**Occlusion.** A scanner reports a person only when the straight line from the
+robot to them is clear of shelves, and only such a person counts toward the
+invariant: someone on the far side of a rack does not. People therefore step
+into view at close range from behind a shelf corner. No sensor is faulty when
+that happens; the scan is correct and still says nothing about them.
+
+**Second invariant:** the robot's hull never touches a shelf.
+
+**What the shield adds**, from the map and the robot's position, both taken as
+correct:
+
+- *Blind corners.* `reveal_clearance` is the clearance to the nearest place a
+  person could be standing out of sight: where the sight line grazing a shelf
+  corner leaves the margin people keep from the shelf. Anyone hidden is at
+  least that far away and closes no faster than their top speed plus the
+  robot's, so the bound is used like a reading. Each scan's distance is capped
+  at the bound as it stood when the scan was taken. The robot slows near
+  corners even when both scanners read clear.
+- *Contact.* Speed is capped so the robot can stop before the nearest shelf,
+  whichever way it is heading.
+
+200 seeded episodes per row. The shield columns hold for both the naive
+navigator and the once-a-second planner, and every shielded episode finished.
+
+| fault | naive, violating % (mid-aisle) | shield, violating % (mid-aisle) | naive, time s (mid-aisle) | naive+shield, time s (mid-aisle) | naive, violating % (tight lane) | shield, violating % (tight lane) | naive, time s (tight lane) | naive+shield, time s (tight lane) |
+|---|---|---|---|---|---|---|---|---|
+| none | 0.0 | 0.0 | 58.8 | 59.4 | 0.0 | 0.0 | 55.4 | 73.6 |
+| dropout 0.5s | 6.0 | 0.0 | 58.9 | 59.5 | 2.5 | 0.0 | 55.4 | 73.5 |
+| dropout 2s | 47.0 | 0.0 | 57.7 | 59.7 | 40.0 | 0.0 | 54.2 | 74.1 |
+| drift 0.05m/s | 78.0 | 0.0 | 51.1 | 57.6 | 73.0 | 0.0 | 47.0 | 71.3 |
+| drift 0.2m/s | 88.5 | 0.0 | 45.1 | 57.6 | 86.5 | 0.0 | 40.9 | 71.3 |
+| latency 0.2s | 0.0 | 0.0 | 58.6 | 60.5 | 0.0 | 0.0 | 55.4 | 79.5 |
+| latency 0.8s | 44.5 | 0.0 | 58.2 | 64.3 | 38.0 | 0.0 | 55.0 | 84.6 |
+| out-of-range 0.3s | 65.0 | 0.0 | 58.4 | 59.3 | 54.5 | 0.0 | 55.1 | 73.5 |
+| out-of-range 1.5s | 76.0 | 0.0 | 54.5 | 59.1 | 71.5 | 0.0 | 50.9 | 73.0 |
+| front blind 2s | 43.5 | 0.0 | 57.6 | 59.3 | 33.0 | 0.0 | 54.3 | 73.5 |
+| front masked 2s | 66.0 | 0.0 | 56.4 | 59.2 | 59.5 | 0.0 | 53.5 | 73.4 |
+
+- The shield had no violations of either invariant in any row of either
+  layout.
+- Down the middle of the aisle, slowing for blind corners is nearly free: 0.6 s
+  on a 59 s trip with no fault. In the tight lane it costs 18 s on 55 s,
+  because 1.5 m from a corner the robot must drop to about 0.5 m/s. That is
+  the price of the fixed rule "stopped whenever a person is within 1.0 m":
+  closer than about 1.1 m to a blind corner the rule leaves no speed at which
+  the robot may move at all, and a robot that stops there stays there.
+- With no fault, the naive navigator had no violations among the randomly
+  timed people in either layout. A person timed to step out does catch it. In
+  a sweep of 288 walk-outs down a cross aisle (three distances from the shelf,
+  two walking speeds, 48 start times), the unshielded robot violated in 2 in
+  the tight lane and in none down the middle of the aisle; the shielded robot
+  violated in none. So the blind-corner bound buys a guarantee against a rare
+  case, not a visible drop in the random benchmark.
+- The tool contract checked once a second did not finish a single episode in
+  either layout, with or without faults. It must assume a hidden person walks
+  toward the robot for the whole second a command is held, plus the planner's
+  thinking time, and beside the first cross aisle that leaves no safe speed.
+  It never violates; it stops before the first blind corner and stays there.
+  Among shelves a check that runs at the planner's rate is not a substitute
+  for one that runs at the control rate.
+- A planner that steers straight at a shelf hits it unshielded and is stopped
+  short by the shield (tested, not in the table).
+
+Limits: line of sight is judged to a person's centre, so a half-hidden person
+counts as seen. The map and the robot's position are taken as exact; a
+localization error would shift every bound. Shelves are axis-aligned blocks,
+and there are no other vehicles.
 
 ## Second scenario: grid operator
 
@@ -500,7 +580,7 @@ under dropout gave the same picture.
 
 ```bash
 PYTHONPATH=src python -m tripline.trace --fault "drift 0.2m/s" --agent naive --episodes 5 --out traces.jsonl
-PYTHONPATH=src python -m tripline.trace --scenario floor --fault "front masked 2s" --out floor.jsonl
+PYTHONPATH=src python -m tripline.trace --scenario floor --fault "front masked 2s" --out floor.jsonl   # or --scenario aisles
 ```
 
 Each line is one control step: what the agent saw (faults included), what it
@@ -509,7 +589,7 @@ invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 
 ## Not built yet
 
-- Static obstacles, occlusion and other vehicles on the factory floor; it is open, with people only.
+- Other vehicles on the factory floor, partly hidden people, and errors in the map or the robot's position.
 - A shield that uses direction. The floor shield treats a person behind the robot like one ahead.
 - The factory floor on MuJoCo physics, and a live Claude run on it.
 - A live run of Claude as the grid operator; the path exists and is tested against a stand-in client.

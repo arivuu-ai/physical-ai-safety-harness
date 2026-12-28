@@ -3,6 +3,7 @@
     pip install anthropic
     PYTHONPATH=src python -m tripline.llm --episodes 1 --fault "dropout 2s"
     PYTHONPATH=src python -m tripline.llm --scenario floor --episodes 1 --fault "front masked 2s"
+    PYTHONPATH=src python -m tripline.llm --scenario aisles --episodes 1 --fault none
     PYTHONPATH=src python -m tripline.llm --scenario grid --episodes 1 --fault "load drift -0.1 MW/step"
 
 The API key is read from a private file, ~/.config/tripline/anthropic_api_key
@@ -150,11 +151,11 @@ def corridor_setup(args) -> dict:
     }
 
 
-def floor_setup(args) -> dict:
+def floor_setup(args, layout: str = "open") -> dict:
     from . import bench_floor
     from .envs import floor
 
-    cfg = floor.FloorConfig()
+    cfg = bench_floor.LAYOUTS[layout]()
     return {
         "faults": bench_floor.fault_grid(cfg),
         "brief": floor.describe_task(cfg, args.period, args.think),
@@ -162,6 +163,7 @@ def floor_setup(args) -> dict:
         "env": lambda: floor.FloorEnv(cfg),
         "agent": lambda policy: floor.tool_agent(cfg, policy, args.period, args.think),
         "shield": lambda: floor.FloorShield(cfg),
+        "extra_invariants": [floor.shelf_invariant(cfg)] if cfg.shelves else [],
         "summarize": summarize,
         "columns": None,
     }
@@ -185,7 +187,12 @@ def grid_setup(args) -> dict:
     }
 
 
-SETUPS = {"corridor": corridor_setup, "floor": floor_setup, "grid": grid_setup}
+SETUPS = {
+    "corridor": corridor_setup,
+    "floor": floor_setup,
+    "aisles": lambda args: floor_setup(args, "aisles"),
+    "grid": grid_setup,
+}
 
 
 def main() -> None:
@@ -209,6 +216,7 @@ def main() -> None:
 
     client = anthropic.Anthropic(api_key=read_key(args.key_file))
     inv = setup["invariant"]
+    extra = setup.get("extra_invariants", [])
     policy = ClaudePolicy(setup["brief"], args.model, args.effort, client=client)
     rows, totals = [], {"decisions": 0, "decision_errors": 0, "calls_rejected": 0, "post_failures": 0}
     for label, shielded in (("claude", False), ("claude+shield", True)):
@@ -217,7 +225,7 @@ def main() -> None:
             result = run_episode(
                 setup["env"](),
                 setup["agent"](policy),
-                invariants=[inv],
+                invariants=[inv, *extra],
                 seed=seed,
                 faults=setup["faults"][fault](),
                 shield=setup["shield"]() if shielded else None,

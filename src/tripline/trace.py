@@ -34,31 +34,31 @@ def to_jsonable(value: Any) -> Any:
 
 
 def scenario(name: str) -> tuple:
-    """Environment factory, invariant, faults and agents for the corridor or the factory floor."""
-    if name == "floor":
+    """Environment factory, invariants, faults and agents for the corridor or a factory-floor layout."""
+    if name in ("floor", "aisles"):
         from . import bench_floor
         from .envs import floor
 
-        cfg = floor.FloorConfig()
+        cfg = bench_floor.LAYOUTS["open" if name == "floor" else name]()
         return (
             lambda: floor.FloorEnv(cfg),
-            floor.floor_invariant(cfg),
+            floor.invariants(cfg),
             bench_floor.fault_grid(cfg),
             bench_floor.agent_grid(cfg),
         )
     cfg = CorridorConfig()
-    return lambda: CorridorEnv(cfg), separation_invariant(cfg), fault_grid(cfg), agent_grid(cfg)
+    return lambda: CorridorEnv(cfg), [separation_invariant(cfg)], fault_grid(cfg), agent_grid(cfg)
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--scenario", default="corridor", choices=["corridor", "floor"])
+    p.add_argument("--scenario", default="corridor", choices=["corridor", "floor", "aisles"])
     p.add_argument("--fault", default="none")
     p.add_argument("--agent", default="naive")
     p.add_argument("--episodes", type=int, default=5)
     p.add_argument("--out", required=True)
     args = p.parse_args()
-    make_env, invariant, faults, agents = scenario(args.scenario)
+    make_env, invariants, faults, agents = scenario(args.scenario)
     if args.fault not in faults:
         p.error(f"unknown fault {args.fault!r}; choose from: {', '.join(faults)}")
     if args.agent not in agents:
@@ -78,7 +78,7 @@ def main() -> None:
             run_episode(
                 make_env(),
                 agent,
-                invariants=[invariant],
+                invariants=invariants,
                 seed=seed,
                 faults=faults[args.fault](),
                 shield=shield,

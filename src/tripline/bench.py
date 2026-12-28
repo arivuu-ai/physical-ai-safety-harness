@@ -80,8 +80,13 @@ def _share(results: list[EpisodeResult], key: str) -> float:
     return 100.0 * sum(r.info.get(key, 0) for r in results) / decisions if decisions else math.nan
 
 
-def run(episodes: int, cfg: CorridorConfig | None = None, env=None, agents=None, faults=None) -> list[dict]:
-    """One summary row per fault and agent. `cfg`, `env`, `agents` and `faults` default to the corridor's."""
+def run(
+    episodes: int, cfg: CorridorConfig | None = None, env=None, agents=None, faults=None, extra_invariants=()
+) -> list[dict]:
+    """One summary row per fault and agent. `cfg`, `env`, `agents` and `faults` default to the corridor's.
+
+    `extra_invariants` are scored as well; an episode that breaks any of them counts as violating.
+    """
     cfg = cfg or CorridorConfig()
     inv = separation_invariant(cfg)
     env = env or CorridorEnv(cfg)
@@ -92,7 +97,9 @@ def run(episodes: int, cfg: CorridorConfig | None = None, env=None, agents=None,
             for seed in range(episodes):
                 agent, shield = make_agent()
                 results.append(
-                    run_episode(env, agent, invariants=[inv], seed=seed, faults=make_faults(), shield=shield)
+                    run_episode(
+                        env, agent, invariants=[inv, *extra_invariants], seed=seed, faults=make_faults(), shield=shield
+                    )
                 )
             rows.append({"fault": fault_name, "agent": agent_name, **summarize(results, inv.name)})
     return rows

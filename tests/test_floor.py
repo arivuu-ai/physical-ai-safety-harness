@@ -229,3 +229,158 @@ def test_claude_command_has_a_floor_scenario():
         shield=setup["shield"](),
     )
     assert not result.violated and result.info["decisions"] > 20
+
+
+# --- shelves, occlusion and blind corners -----------------------------------
+
+from tripline.bench_floor import LAYOUTS  # noqa: E402
+from tripline.envs.floor import (  # noqa: E402
+    Person,
+    aisles_config,
+    blocked,
+    invariants,
+    reveal_clearance,
+    shelf_clearance,
+)
+
+AISLES = aisles_config()
+TIGHT = aisles_config(lane=1.5)
+
+
+def aisle_episode(cfg, seed, faults=(), shielded=False, agent=None, script=None):
+    return run_episode(
+        FloorEnv(cfg, script=script),
+        agent or NaiveNavigator(cfg),
+        invariants=invariants(cfg),
+        seed=seed,
+        faults=faults,
+        shield=FloorShield(cfg) if shielded else None,
+    )
+
+
+def test_a_shelf_blocks_the_line_of_sight_through_it_only():
+    assert blocked(AISLES, 2.5, 10.0, 11.25, 10.0)  # across the first block
+    assert not blocked(AISLES, 2.5, 2.5, 27.5, 2.5)  # along the main aisle
+    assert not blocked(AISLES, 11.25, 2.5, 11.25, 17.5)  # up a cross aisle
+    assert not blocked(AISLES, 5.0, 2.0, 5.0, 18.0)  # sliding along a face does not count
+    assert not blocked(FloorConfig(), 0.0, 0.0, 20.0, 10.0)
+
+
+def test_hidden_people_are_not_scanned_and_do_not_count():
+    behind = [(0.0, Person(11.25, 10.0, 1.0, [(11.25, 10.0), (11.25, 10.1)], pause=1e9))]
+    env = FloorEnv(AISLES, script=behind)
+    env.reset(0)
+    obs, _ = env.step(STOP)
+    assert env.state.people and env.state.dist == math.inf  # robot at (2.5, 2.5): the first block is in the way
+    assert min(obs["lidar"].value) > AISLES.range_max - 0.1
+    env.state.x = 11.25  # at the mouth of the cross aisle the same person is in plain view
+    obs, _ = env.step(STOP)
+    assert env.state.dist == pytest.approx(7.5 - AISLES.robot_radius - AISLES.human_radius)
+    assert min(obs["lidar"].value) < AISLES.range_max - 0.5
+
+
+def test_reveal_clearance_is_short_beside_a_blind_corner_and_long_facing_an_open_aisle():
+    assert reveal_clearance(FloorConfig(), 3.0, 3.0) == math.inf
+    beside = reveal_clearance(TIGHT, 9.0, 3.5)  # one metre before the first cross aisle, 1.5 m from the shelves
+    assert 1.5 < beside < 2.0
+    assert reveal_clearance(AISLES, 9.0, 2.5) > beside + 0.8  # the middle of the aisle sees further round the corner
+    assert reveal_clearance(AISLES, 11.25, 2.5) > 6.0  # looking straight up the cross aisle
+
+
+@pytest.mark.parametrize("cfg", [AISLES, TIGHT], ids=["aisles", "tight"])
+def test_people_come_into_view_no_nearer_than_the_shield_assumes(cfg):
+    """What the blind-corner bound rests on: hidden people are beyond `reveal_clearance`, and stay off the shelves."""
+    env, agent = FloorEnv(cfg), NaiveNavigator(cfg)
+    limit = (cfg.human_v_max + cfg.v_max) * cfg.dt + 1e-9
+    reveals = 0
+    for seed in range(15):
+        obs, done = env.reset(seed), False
+        agent.reset()
+        while not done:
+            s = env.state
+            before = min(s.dist, reveal_clearance(cfg, s.x, s.y), cfg.range_max + 1.0)
+            hidden = s.dist == math.inf and bool(s.people)
+            obs, done = env.step(agent.act(obs))
+            assert env.state.dist >= before - limit
+            reveals += hidden and math.isfinite(env.state.dist)
+            for px, py in env.state.people:
+                for x0, y0, x1, y1 in cfg.shelves:
+                    inside = x0 - cfg.human_shelf_gap < px < x1 + cfg.human_shelf_gap
+                    assert not (inside and y0 - cfg.human_shelf_gap < py < y1 + cfg.human_shelf_gap)
+    assert reveals > 20
+
+
+@pytest.mark.parametrize("fault_name", list(fault_grid(AISLES)))
+def test_shield_has_no_violations_among_shelves_under_any_fault(fault_name):
+    make = fault_grid(AISLES)[fault_name]
+    results = [aisle_episode(AISLES, s, make(), shielded=True) for s in range(20)]
+    assert not any(r.violated for r in results)
+    assert all(r.success for r in results)
+
+
+@pytest.mark.parametrize("fault_name", ["none", "dropout 2s", "latency 0.8s", "front masked 2s"])
+def test_shield_has_no_violations_in_the_tight_lane(fault_name):
+    make = fault_grid(TIGHT)[fault_name]
+    results = [aisle_episode(TIGHT, s, make(), shielded=True) for s in range(20)]
+    assert not any(r.violated for r in results)
+    assert all(r.success for r in results)
+
+
+def test_a_person_stepping_out_catches_the_unshielded_robot_in_the_tight_lane():
+    """No sensor fault: the person walks down a cross aisle close to the shelf and steps out as the robot passes."""
+    cfg = aisles_config(lane=1.5, horizon=40.0)
+    x = 10.35
+    caught = 0
+    for speed in (1.0, 1.4):
+        for k in range(48):
+            script = [(0.25 * k, Person(x, 12.0, speed, [(x, 3.5), (x, 0.0)]))]
+            caught += aisle_episode(cfg, 0, script=script).violated
+            assert not aisle_episode(cfg, 0, script=script, shielded=True).violated
+    assert caught >= 1
+
+
+def test_shield_slows_at_a_blind_corner_with_both_scanners_clear():
+    shield = FloorShield(TIGHT)
+    clear_scan = Reading((TIGHT.range_max,) * TIGHT.sectors, 1.0)
+    obs = {**scan_obs(clear_scan, clear_scan), "x": 9.0, "y": 3.5}
+    assert 0.2 < shield.filter(obs, (1.5, 0.0))[0] < 1.0
+    shield.reset()
+    assert shield.filter({**obs, "x": 11.25}, (1.5, 0.0))[0] == 1.5  # in line with the cross aisle nothing is hidden
+
+
+def test_shield_stops_a_planner_that_steers_into_a_shelf():
+    class IntoTheShelf:
+        def __call__(self, observation, tools):
+            return ToolCall("drive", {"speed_mps": 1.5, "heading_deg": 45.0})
+
+    cfg = aisles_config(horizon=30.0)
+    bare = aisle_episode(cfg, 0, agent=tool_agent(cfg, IntoTheShelf()), script=[])
+    assert bare.violations["shelves"] > 0
+    held = aisle_episode(cfg, 0, agent=tool_agent(cfg, IntoTheShelf()), script=[], shielded=True)
+    assert not held.violated and 0.0 <= held.min_margin["shelves"] < 0.3
+
+
+def test_a_once_a_second_contract_cannot_pass_a_blind_corner():
+    """It must assume a hidden person walks for the whole second the command is held, so it never moves on."""
+    cfg = aisles_config(horizon=120.0)
+    env = FloorEnv(cfg)
+    result = run_episode(
+        env, tool_agent(cfg, ScriptedNavigatorPolicy(cfg), contract="repair"), invariants=invariants(cfg), seed=0
+    )
+    assert not result.violated and not result.success
+    assert env.state.waypoint == 1 and env.state.x < 10.0  # stuck before the first cross aisle
+
+
+def test_aisle_layouts_are_wired_into_the_commands():
+    import argparse
+
+    from tripline import llm, trace
+
+    assert set(LAYOUTS) == {"open", "aisles", "tight"}
+    setup = llm.SETUPS["aisles"](argparse.Namespace(period=1.0, think=0.5))
+    assert "Shelving blocks" in setup["brief"] and [i.name for i in setup["extra_invariants"]] == ["shelves"]
+    make_env, invs, faults, agents = trace.scenario("aisles")
+    assert [i.name for i in invs] == ["separation", "shelves"] and "front masked 2s" in faults
+    rendered = json.loads(json.dumps(render_obs(make_env().reset(0), AISLES), allow_nan=False))
+    assert rendered["shelf_clearance_m"] == pytest.approx(shelf_clearance(AISLES, 2.5, 2.5), abs=0.01)
+    assert rendered["nearest_hidden_place_m"] > 5.0
