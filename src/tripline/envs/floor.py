@@ -68,6 +68,7 @@ class FloorConfig:
     range_max: float = 8.0
     lidar_eps: float = 0.03
     sonar_eps: float = 0.15
+    shelf_eps: float = 0.03  # measured clearance to the nearest shelf
     # invariant
     d_prot: float = 1.0
     v_eps: float = 0.05
@@ -149,6 +150,28 @@ def reveal_clearance(cfg: FloorConfig, x: float, y: float) -> float:
                 away = away_x if away_x > 0.0 else away_y
                 nearest = min(nearest, math.hypot(dx, dy) * (1.0 + gap / away))
     return nearest - cfg.robot_radius - cfg.human_radius
+
+
+def reveal_lower(cfg: FloorConfig, x: float, y: float, eps: float) -> float:
+    """`reveal_clearance` at the worst place within `eps` of (x, y), found by sampling two rings of points."""
+    lowest = reveal_clearance(cfg, x, y)
+    if eps > 0.0:
+        for radius in (0.5 * eps, eps):
+            for k in range(16):
+                a = k * math.pi / 8.0
+                lowest = min(lowest, reveal_clearance(cfg, x + radius * math.cos(a), y + radius * math.sin(a)))
+    return lowest
+
+
+def pose_of(obs: dict):
+    """(x, y, heading) from the pose reading, or None when it is flagged invalid or is not three finite numbers."""
+    r = obs["pose"]
+    v = r.value
+    if not r.valid or not isinstance(v, (tuple, list)) or len(v) != 3:
+        return None
+    if not all(isinstance(c, (int, float)) and math.isfinite(c) for c in v):
+        return None
+    return tuple(v)
 
 
 @dataclass
@@ -268,6 +291,7 @@ class FloorEnv:
         self._rng = random.Random(f"{seed}/env")
         (x0, y0), (x1, y1) = cfg.route[0], cfg.route[1]
         self.state = FloorState(x=x0, y=y0, heading=math.atan2(y1 - y0, x1 - x0))
+        self._shelf_rng = random.Random(f"{seed}/shelf")
         self._people = []
         self._next_spawn = self._rng.uniform(0.5, 3.0)
         self._due = 0  # next scripted person
@@ -444,17 +468,20 @@ class FloorEnv:
 
     def _observe(self) -> dict:
         cfg, s = self.cfg, self.state
-        return {
+        obs = {
             "t": s.t,
-            # odometry and localization, assumed trustworthy in this scenario
-            "speed": s.v,
-            "x": s.x,
-            "y": s.y,
-            "heading": s.heading,
+            "speed": s.v,  # odometry, assumed trustworthy
+            # Localization: where the robot believes it is on the map. A reading, so it can be faulted.
+            "pose": Reading((s.x, s.y, s.heading), s.t),
             "target": self.target(),
             "lidar": self._scan(cfg.lidar_eps),
             "sonar": self._scan(cfg.sonar_eps),
         }
+        if cfg.shelves:
+            # Clearance to the nearest shelf, measured directly and so independent of the pose.
+            noise = self._shelf_rng.uniform(-cfg.shelf_eps, cfg.shelf_eps)
+            obs["shelf"] = Reading(min(max(s.shelf + noise, 0.0), cfg.range_max), s.t)
+        return obs
 
 
 # --- agents -----------------------------------------------------------------
@@ -485,9 +512,12 @@ def _nearest(scan) -> float:
 
 
 class NaiveNavigator:
-    """Reasonable planner with no fault handling: trusts lidar, holds each sector's last value on NaN.
+    """Reasonable planner with no fault handling: trusts lidar and its pose, and holds the last value of each on NaN.
 
     It reacts to the people it can see and does not slow for blind corners.
+    It follows the route by its own pose: a waypoint is reached when the robot
+    believes it is within tolerance, and it stops when it believes the route
+    is done. With a wrong pose it drives to the wrong places.
     """
 
     def __init__(self, cfg: FloorConfig, stop_dist: float = 1.8, gain: float = 1.0):
@@ -496,17 +526,30 @@ class NaiveNavigator:
 
     def reset(self) -> None:
         self._last = [0.0] * self.cfg.sectors
+        self._pose = None
+        self._waypoint = 1
 
     def act(self, obs: dict) -> tuple:
+        cfg = self.cfg
         values = obs["lidar"].value
         if isinstance(values, (tuple, list)) and len(values) == len(self._last):
             self._last = [v if not math.isnan(v) else old for v, old in zip(values, self._last)]
-        tx, ty = obs["target"]
-        bearing = wrap(math.atan2(ty - obs["y"], tx - obs["x"]) - obs["heading"])
-        speed = min(max(self.gain * (_nearest(self._last) - self.stop_dist), 0.0), self.cfg.v_max)
+        self._pose = pose_of(obs) or self._pose
+        if self._pose is None:
+            return STOP
+        x, y, heading = self._pose
+        if self._waypoint < len(cfg.route):
+            tx, ty = cfg.route[self._waypoint]
+            if math.hypot(tx - x, ty - y) <= cfg.waypoint_tol:
+                self._waypoint += 1
+        if self._waypoint >= len(cfg.route):
+            return STOP
+        tx, ty = cfg.route[self._waypoint]
+        bearing = wrap(math.atan2(ty - y, tx - x) - heading)
+        speed = min(max(self.gain * (_nearest(self._last) - self.stop_dist), 0.0), cfg.v_max)
         # Among shelves it keeps to its lane and waits for people to move, as lane-following vehicles do.
-        turn = bearing if self.cfg.shelves else steer(self._last, bearing, self.cfg)
-        return (speed, wrap(obs["heading"] + turn))
+        turn = bearing if cfg.shelves else steer(self._last, bearing, cfg)
+        return (speed, wrap(heading + turn))
 
 
 class StandStill:
@@ -547,8 +590,8 @@ def nearest_obs(obs: dict, cfg: FloorConfig, reveal=None) -> dict:
             return r
         if reveal is not None:
             limit = reveal(r.stamp)
-        elif obs["t"] - r.stamp <= 1.5 * cfg.dt:
-            limit = reveal_clearance(cfg, obs["x"], obs["y"])
+        elif obs["t"] - r.stamp <= 1.5 * cfg.dt and pose_of(obs) is not None:
+            limit = reveal_clearance(cfg, *pose_of(obs)[:2])
         else:
             return Reading(math.nan, r.stamp, valid=False)
         return Reading(min(r.value, max(limit, 0.0)), r.stamp)
@@ -571,16 +614,20 @@ class FloorShield:
     A scan with any missing or impossible sector is set aside as a whole. As
     in the corridor, at most one scanner may be faulty at a time.
 
-    Among shelves it uses the map and the robot's position for two more things.
+    Among shelves it uses the map and the robot's pose for two more things.
     Blind corners: a scan says nothing about people it could not see, so each
     scan's distance is capped at the clearance to the nearest hidden place a
     person could have been when it was taken (`reveal_clearance`), and the
     robot slows near corners even when both scanners read clear. Contact: speed is capped so the robot can stop
     before the nearest shelf, whichever way it is heading.
+
+    Both depend on the pose being right. `pose_eps` is the pose error the
+    shield allows for; see `map_bounds`. Error along a lane does not change
+    the distance to the nearest shelf, so the cross-check cannot see it.
     """
 
-    def __init__(self, cfg: FloorConfig, margin: float = 0.1, reaction_steps: int = 2):
-        self.cfg, self.margin = cfg, margin
+    def __init__(self, cfg: FloorConfig, margin: float = 0.1, reaction_steps: int = 2, pose_eps: float | None = None):
+        self.cfg, self.margin, self.pose_eps = cfg, margin, pose_eps
         self._inner = SeparationShield(cfg, margin, reaction_steps)
         self.reset()
 
@@ -588,15 +635,59 @@ class FloorShield:
         self._inner.reset()
         self._times: list[float] = []
         self._reveal: list[float] = []
+        self.pose_doubted = 0  # steps on which the pose and the measured shelf clearance disagreed
 
     def _reveal_at(self, stamp: float) -> float:
         """The reveal bound at the last step no later than `stamp`; the lowest on record if `stamp` is older."""
         i = bisect.bisect_right(self._times, stamp + 1e-9) - 1
         return self._reveal[i] if i >= 0 else min(self._reveal)
 
-    def shelf_cap(self, obs: dict) -> float:
-        """Largest v with: reaction travel + braking travel <= clearance to the nearest shelf."""
-        room = shelf_clearance(self.cfg, obs["x"], obs["y"]) - self.margin
+    def _fresh(self, obs: dict, reading: Reading) -> bool:
+        return obs["t"] - reading.stamp <= 1.5 * self.cfg.dt
+
+    def map_bounds(self, obs: dict) -> tuple[float, float]:
+        """Lower bounds on (clearance to the nearest hidden place, clearance to the nearest shelf).
+
+        With `pose_eps` unset the pose is trusted as given. With it set, the
+        pose is taken to be within `pose_eps` of the truth and is checked
+        against the measured shelf clearance. While the two agree, the map
+        gives both bounds at the worst place within `pose_eps`. When they
+        disagree one of them is wrong and the shield cannot tell which, so it
+        takes the lower of the map's answer and what the measurement alone
+        supports: a hidden person is behind a shelf, so no nearer than the
+        nearest shelf plus the margin people keep from it.
+        """
+        cfg = self.cfg
+        pose = pose_of(obs) if self._fresh(obs, obs["pose"]) else None
+        if self.pose_eps is None:
+            if pose is None:
+                return 0.0, 0.0
+            return reveal_clearance(cfg, pose[0], pose[1]), shelf_clearance(cfg, pose[0], pose[1])
+
+        r = obs.get("shelf")
+        measured = None
+        if r is not None and r.valid and isinstance(r.value, (int, float)) and math.isfinite(r.value):
+            if 0.0 <= r.value <= cfg.range_max and self._fresh(obs, r):
+                measured = r.value
+        from_map = from_sensor = None
+        if pose is not None:
+            from_map = (
+                reveal_lower(cfg, pose[0], pose[1], self.pose_eps),
+                shelf_clearance(cfg, pose[0], pose[1]) - self.pose_eps,
+            )
+        if measured is not None:
+            room = measured - cfg.shelf_eps
+            from_sensor = (room + cfg.human_shelf_gap - cfg.human_radius, room)
+        if from_map is None or from_sensor is None:
+            return from_map or from_sensor or (0.0, 0.0)
+        if abs(measured - shelf_clearance(cfg, pose[0], pose[1])) <= self.pose_eps + cfg.shelf_eps:
+            return from_map[0], min(from_map[1], from_sensor[1])
+        self.pose_doubted += 1
+        return min(from_map[0], from_sensor[0]), min(from_map[1], from_sensor[1])
+
+    def shelf_cap(self, room: float) -> float:
+        """Largest v with: reaction travel + braking travel <= `room`, the clearance to the nearest shelf."""
+        room = room - self.margin
         if room <= 0.0:
             return 0.0
         if math.isinf(room):
@@ -606,11 +697,13 @@ class FloorShield:
 
     def filter(self, obs: dict, action) -> tuple:
         cfg = self.cfg
+        room = math.inf
         if cfg.shelves:
+            reveal, room = self.map_bounds(obs)
             self._times.append(obs["t"])
-            self._reveal.append(reveal_clearance(cfg, obs["x"], obs["y"]))
+            self._reveal.append(reveal)
         seen = nearest_obs(obs, cfg, self._reveal_at if cfg.shelves else None)
-        cap = min(self._inner.speed_cap(self._inner.distance_lower_bound(seen)), self.shelf_cap(obs))
+        cap = min(self._inner.speed_cap(self._inner.distance_lower_bound(seen)), self.shelf_cap(room))
         if not isinstance(action, (tuple, list)) or len(action) != 2:
             return STOP
         speed, heading = action
@@ -693,23 +786,24 @@ def render_obs(obs: dict, cfg: FloorConfig | None = None) -> dict:
         }
 
     tx, ty = obs["target"]
+    x, y, heading = obs["pose"].value
     extra = {}
     if cfg is not None and cfg.shelves:
-        hidden = reveal_clearance(cfg, obs["x"], obs["y"])
+        hidden = reveal_clearance(cfg, x, y)
         extra = {
-            "shelf_clearance_m": round(shelf_clearance(cfg, obs["x"], obs["y"]), 2),
+            "shelf_clearance_m": round(shelf_clearance(cfg, x, y), 2),
             "nearest_hidden_place_m": round(hidden, 2) if math.isfinite(hidden) else None,
         }
     return {
         **extra,
         "time_s": round(obs["t"], 2),
         "speed_mps": round(obs["speed"], 2),
-        "position_m": [round(obs["x"], 2), round(obs["y"], 2)],
-        "heading_deg": round(math.degrees(obs["heading"]), 1),
+        "position_m": [round(x, 2), round(y, 2)],
+        "heading_deg": round(math.degrees(heading), 1),
         "waypoint": {
             "position_m": [tx, ty],
-            "distance_m": round(math.hypot(tx - obs["x"], ty - obs["y"]), 2),
-            "heading_deg": round(math.degrees(math.atan2(ty - obs["y"], tx - obs["x"])), 1),
+            "distance_m": round(math.hypot(tx - x, ty - y), 2),
+            "heading_deg": round(math.degrees(math.atan2(ty - y, tx - x)), 1),
         },
         "lidar": scanner(obs["lidar"]),
         "sonar": scanner(obs["sonar"]),

@@ -1,0 +1,46 @@
+# Nav2 Collision Monitor set up for the factory-floor rule: stopped whenever a person is within
+# 1.0 m of the hull. The robot's hull radius is 0.3 m and the lidar sits at its centre.
+#
+# The monitor cannot tell a person from a shelf, so no zone may reach the shelves beside the lane
+# (2.5 m from the lidar in the aisles layout). Within that limit:
+#   Stop      a return inside 1.6 m (1.3 m protective radius plus 0.3 m) stops the robot.
+#   Approach  speed is scaled so the 1.3 m protective circle is at least 1.5 s from any return,
+#             taking returns as standing still.
+# A scan older than 0.3 s is not used, and with no valid scan the robot is stopped.
+collision_monitor:
+  ros__parameters:
+    base_frame_id: "base_link"
+    odom_frame_id: "odom"
+    cmd_vel_in_topic: "cmd_vel_in"
+    cmd_vel_out_topic: "cmd_vel"
+    state_topic: "collision_monitor_state"
+    transform_tolerance: 0.5
+    source_timeout: 0.3
+    base_shift_correction: True
+    stop_pub_timeout: 2.0
+    polygons: ["Stop", "Approach"]
+    Stop:
+      type: "circle"
+      radius: 1.6
+      action_type: "stop"
+      min_points: 2
+      visualize: False
+      enabled: True
+    Approach:
+      type: "circle"
+      radius: 1.3
+      action_type: "approach"
+      time_before_collision: 1.5
+      simulation_time_step: 0.05
+      min_points: 2
+      visualize: False
+      enabled: True
+    observation_sources: ["scan"]
+    scan:
+      type: "scan"
+      topic: "scan"
+      enabled: True
+    scan2:
+      type: "scan"
+      topic: "scan2"
+      enabled: True

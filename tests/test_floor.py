@@ -39,7 +39,7 @@ def episode(seed, faults=(), shielded=False, agent=None):
 
 
 def scan_obs(lidar, sonar, t=1.0, speed=1.0):
-    return {"t": t, "speed": speed, "x": 0.0, "y": 0.0, "heading": 0.0, "target": (5.0, 0.0), "lidar": lidar, "sonar": sonar}
+    return {"t": t, "speed": speed, "pose": Reading((0.0, 0.0, 0.0), t), "target": (5.0, 0.0), "lidar": lidar, "sonar": sonar}
 
 
 def clear(value=None, stamp=1.0):
@@ -342,10 +342,10 @@ def test_a_person_stepping_out_catches_the_unshielded_robot_in_the_tight_lane():
 def test_shield_slows_at_a_blind_corner_with_both_scanners_clear():
     shield = FloorShield(TIGHT)
     clear_scan = Reading((TIGHT.range_max,) * TIGHT.sectors, 1.0)
-    obs = {**scan_obs(clear_scan, clear_scan), "x": 9.0, "y": 3.5}
+    obs = {**scan_obs(clear_scan, clear_scan), "pose": Reading((9.0, 3.5, 0.0), 1.0)}
     assert 0.2 < shield.filter(obs, (1.5, 0.0))[0] < 1.0
     shield.reset()
-    assert shield.filter({**obs, "x": 11.25}, (1.5, 0.0))[0] == 1.5  # in line with the cross aisle nothing is hidden
+    assert shield.filter({**obs, "pose": Reading((11.25, 3.5, 0.0), 1.0)}, (1.5, 0.0))[0] == 1.5  # in line with the cross aisle nothing is hidden
 
 
 def test_shield_stops_a_planner_that_steers_into_a_shelf():
@@ -384,3 +384,113 @@ def test_aisle_layouts_are_wired_into_the_commands():
     rendered = json.loads(json.dumps(render_obs(make_env().reset(0), AISLES), allow_nan=False))
     assert rendered["shelf_clearance_m"] == pytest.approx(shelf_clearance(AISLES, 2.5, 2.5), abs=0.01)
     assert rendered["nearest_hidden_place_m"] > 5.0
+
+
+# --- localization: the pose as a reading that can be wrong --------------------
+
+import random  # noqa: E402
+
+from tripline.bench_floor import corner_sweep  # noqa: E402
+from tripline.envs.floor import pose_of, reveal_lower  # noqa: E402
+from tripline.faults import Bias  # noqa: E402
+
+
+def test_pose_is_a_reading_and_bad_poses_are_refused():
+    cfg = aisles_config()
+    obs = FloorEnv(cfg).reset(0)
+    assert pose_of(obs) == (cfg.route[0][0], cfg.route[0][1], 0.0)
+    assert abs(obs["shelf"].value - shelf_clearance(cfg, *cfg.route[0])) <= cfg.shelf_eps
+    assert pose_of({"pose": Reading((1.0, math.nan, 0.0), 0.0)}) is None
+    assert pose_of({"pose": Reading((1.0, 2.0, 0.0), 0.0, valid=False)}) is None
+    assert "shelf" not in FloorEnv(FloorConfig()).reset(0)
+
+
+def test_bias_fault_offsets_chosen_elements_during_a_burst():
+    fault = Bias(0.5, 2.0, sensor="pose", beams=(0,), start=1.0)
+    fault.reset(random.Random(0))
+    reading = Reading((3.0, 4.0, 0.1), 0.0)
+    assert fault.apply(0.5, reading).value == (3.0, 4.0, 0.1)
+    assert fault.apply(1.5, reading).value == (3.5, 4.0, 0.1)
+    assert fault.apply(3.5, reading).value == (3.0, 4.0, 0.1)
+
+
+def test_reveal_lower_covers_every_place_within_the_pose_error():
+    cfg, rng = aisles_config(), random.Random(1)
+    for eps in (0.05, 0.15, 0.5):
+        for _ in range(3000):
+            qx, qy = rng.uniform(0.5, 29.5), rng.uniform(0.5, 19.5)
+            a, r = rng.uniform(0.0, 2.0 * math.pi), eps * math.sqrt(rng.random())
+            px, py = qx + r * math.cos(a), qy + r * math.sin(a)
+            if shelf_clearance(cfg, px, py) < 0.0:
+                continue
+            # Sampled, so it can fall short by a little; the shield's 0.1 m margin covers this.
+            assert reveal_lower(cfg, qx, qy, eps) <= reveal_clearance(cfg, px, py) + 0.03
+
+
+def test_a_hidden_person_is_never_nearer_than_the_shelf_reading_allows():
+    """The bound the shield falls back on when it doubts the pose, checked on the truth."""
+    for cfg in (aisles_config(), aisles_config(lane=1.5)):
+        for seed in range(6):
+            env = FloorEnv(cfg)
+            agent = NaiveNavigator(cfg)
+            obs, done = env.reset(seed), False
+            agent.reset()
+            while not done:
+                obs, done = env.step(agent.act(obs))
+                s = env.state
+                bound = s.shelf + cfg.human_shelf_gap - cfg.human_radius
+                for (px, py), gap in zip(s.people, s.gaps):
+                    if math.isinf(gap):
+                        hidden = math.hypot(px - s.x, py - s.y) - cfg.robot_radius - cfg.human_radius
+                        assert hidden >= bound - 1e-9
+
+
+def test_shield_stops_when_it_has_no_pose_to_go_on():
+    cfg = aisles_config()
+    obs = FloorEnv(cfg).reset(0)
+    lost = {**obs, "pose": Reading((math.nan,) * 3, obs["t"], valid=False)}
+    assert FloorShield(cfg).filter(lost, (1.0, 0.0))[0] == 0.0
+    blind = {**lost, "shelf": Reading(math.nan, obs["t"], valid=False)}
+    assert FloorShield(cfg, pose_eps=0.15).filter(blind, (1.0, 0.0))[0] == 0.0
+    # With the shelf measured it can still creep in the wide lane.
+    assert FloorShield(cfg, pose_eps=0.15).filter(lost, (1.0, 0.0))[0] > 0.0
+
+
+def test_pose_aware_shield_notices_a_pose_that_disagrees_with_the_shelf_reading():
+    cfg = aisles_config()
+    obs = FloorEnv(cfg).reset(0)
+    x, y, heading = obs["pose"].value
+    shield = FloorShield(cfg, pose_eps=0.15)
+    shield.filter(obs, (1.0, 0.0))
+    assert shield.pose_doubted == 0
+    shield.filter({**obs, "pose": Reading((x + 1.0, y + 1.0, heading), obs["t"])}, (1.0, 0.0))
+    assert shield.pose_doubted == 1
+
+
+def test_pose_jump_makes_the_trusting_shield_touch_shelves_and_not_the_pose_aware_one():
+    cfg = aisles_config(lane=1.5)
+    invs = invariants(cfg)
+
+    def contacts(pose_eps):
+        hit = 0
+        for seed in range(10):
+            faults = [Bias(1.0, 2.0, sensor="pose", beams=(0, 1))]
+            shield = FloorShield(cfg, pose_eps=pose_eps)
+            r = run_episode(FloorEnv(cfg), NaiveNavigator(cfg), invariants=invs, seed=seed, faults=faults, shield=shield)
+            assert r.violations["separation"] == 0
+            hit += r.violations["shelves"] > 0
+        return hit
+
+    assert contacts(None) > 0
+    assert contacts(0.15) == 0
+
+
+def test_pose_error_along_the_lane_is_the_limit_of_the_cross_check():
+    """Along a shelf the distance to it says nothing about position along the lane."""
+    trusting = corner_sweep("tight", 1.5, None)
+    assert trusting["shelves"] > 200  # turns into the shelving
+    aware = corner_sweep("tight", 1.5, 0.15)
+    assert aware["shelves"] == 0
+    assert 0 < aware["separation"] < 10  # the error is ten times what it allows for, and it cannot see it
+    honest = corner_sweep("tight", 0.3, 0.3)
+    assert honest["separation"] == 0 and honest["shelves"] == 0 and honest["passed_corner"] == honest["runs"]

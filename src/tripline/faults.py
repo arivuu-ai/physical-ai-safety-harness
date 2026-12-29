@@ -87,6 +87,27 @@ class OutOfRange(_Windowed):
         return reading
 
 
+class Bias(_Windowed):
+    """A fixed offset added during each burst, still flagged valid: a pose estimate that jumps and jumps back."""
+
+    def __init__(
+        self, offset: float, duration: float, every: float = 6.0, sensor: str = "lidar", beams=None, start: float | None = None
+    ):
+        super().__init__(duration, every, sensor, beams)
+        self.offset = offset
+        self.start = start  # time of the first burst; random when not given
+
+    def reset(self, rng: random.Random) -> None:
+        super().reset(rng)
+        if self.start is not None:
+            self._next = self.start
+
+    def apply(self, t: float, reading: Reading) -> Reading:
+        if self.active(t) and reading.valid:
+            return Reading(self._map(reading.value, lambda v: v + self.offset), reading.stamp, reading.valid)
+        return reading
+
+
 class LatencySpike(_Windowed):
     """During each burst the delivered reading is `delay` seconds old.
 

@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 90 tests, ~1.5 min (122 with the grid and mujoco extras installed, ~6.5 min)
+python -m pytest -q                                   # 98 tests, ~3.5 min (130 with the grid and mujoco extras installed, ~10 min)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -226,8 +226,9 @@ so they approach from any side. The agent has one skill-level tool,
 
 **Sensors.** Two scanners, lidar (±0.03 m) and sonar (±0.15 m). Each reports
 the clearance to the nearest person in 24 sectors of 15° around the robot,
-like a dense scan min-pooled into sectors. Position, heading and speed are
-taken as correct.
+like a dense scan min-pooled into sectors. Speed is taken as correct. Position
+and heading come as a pose reading, correct unless a pose fault is injected
+(see "When the robot is wrong about where it is").
 
 **Invariant:** the robot is stopped whenever a person is within 1.0 m of its
 hull, in any direction.
@@ -359,9 +360,173 @@ navigator and the once-a-second planner, and every shielded episode finished.
   short by the shield (tested, not in the table).
 
 Limits: line of sight is judged to a person's centre, so a half-hidden person
-counts as seen. The map and the robot's position are taken as exact; a
-localization error would shift every bound. Shelves are axis-aligned blocks,
+counts as seen. The map is taken as exact. Shelves are axis-aligned blocks,
 and there are no other vehicles.
+
+### When the robot is wrong about where it is
+
+```bash
+PYTHONPATH=src python -m tripline.bench_floor --layout tight --pose --episodes 200   # faults on the pose
+PYTHONPATH=src python -m tripline.bench_floor --layout tight --corner                # pose error along the lane at a blind corner
+```
+
+Both things the shield does among shelves, the blind-corner bound and the stop
+before a shelf, are worked out from the map and the robot's pose. The pose is
+therefore a reading like any other, `obs["pose"]`, and can be faulted: a slow
+drift, a jump of 0.3 m or 1 m that lasts 2 s, or no pose for 2 s. The navigator
+follows its route by the pose it is given, so with a wrong pose it drives to
+the wrong places.
+
+`FloorShield(cfg, pose_eps=0.15)` is the pose-aware shield. It differs from
+the plain one in three ways:
+
+- It takes both bounds at the worst place within `pose_eps` of the reported
+  pose.
+- It reads a second sensor, `obs["shelf"]`, the measured clearance to the
+  nearest shelf (±0.03 m), and never lets the robot move faster than it can
+  stop within that.
+- It compares the measurement with what the map says at the reported pose.
+  When they differ by more than the two error bounds, one of them is wrong and
+  it cannot tell which, so it takes the lower of the two answers. The
+  measurement alone still supports a blind-corner bound: a hidden person is
+  behind a shelf, so no nearer than the nearest shelf plus the 0.3 m people
+  keep from it.
+
+Pose faults in the tight lane, 200 episodes per row. "Near a person" and
+"touched a shelf" are the share of episodes that broke each rule.
+
+| Pose fault | Agent | Near a person | Touched a shelf | Finished | Time (s) |
+|---|---|---|---|---|---|
+| none | naive | 0% | 0% | 100% | 55.4 |
+| none | naive + shield | 0% | 0% | 100% | 73.6 |
+| none | naive + pose-aware shield | 0% | 0% | 100% | 90.5 |
+| drift 3 cm/s | naive | 1.5% | 42% | 0% | - |
+| drift 3 cm/s | naive + shield | 0% | 0% | 0% | - |
+| drift 3 cm/s | naive + pose-aware shield | 0% | 0% | 0% | - |
+| jump 1 m for 2 s | naive | 0.5% | 10% | 56.5% | 56.9 |
+| jump 1 m for 2 s | naive + shield | 0.5% | 17% | 12.5% | 88.1 |
+| jump 1 m for 2 s | naive + pose-aware shield | 0% | 0% | 95.5% | 123.2 |
+| no pose for 2 s | naive | 1% | 18% | 100% | 58.2 |
+| no pose for 2 s | naive + shield | 0% | 0% | 100% | 101.9 |
+| no pose for 2 s | naive + pose-aware shield | 0% | 0% | 91.5% | 120.7 |
+
+What this shows:
+
+- The plain shield is not safe against a wrong pose. With 1 m jumps the robot
+  touched a shelf in 17% of episodes behind it, more often than with no shield,
+  and came too near a person in 0.5%.
+- The pose-aware shield broke neither rule in any setting (six, counting drift
+  at 1 cm/s and jumps of 0.3 m, which are in `results/`). It costs speed: 90.5 s
+  against 73.6 s with no fault, and about 120 s under faults, because near a
+  corner the allowance for pose error leaves little speed.
+- Under drift nobody finishes. The safety layer can stop the robot touching a
+  shelf; it cannot get it to waypoints it can no longer find.
+- In the wide lane no pose fault broke a rule for any agent, including the
+  unshielded one. Pose error only matters when the robot runs close to shelves.
+
+**The limit: error along the lane.** Beside a long shelf the distance to it is
+the same wherever the robot is along the lane, so the cross-check cannot see
+an error in that direction. The corner sweep sets a fixed error along the lane
+once the robot is beside the first shelf, then walks a person out of the cross
+aisle at 288 timings (tight lane):
+
+| Pose error along the lane | Shield | Near a person | Touched a shelf | Passed the corner |
+|---|---|---|---|---|
+| 0.3 m | trusts the pose | 0 | 0 | 288 |
+| 0.3 m | allows 0.15 m | 0 | 0 | 288 |
+| 0.3 m | allows 0.3 m | 0 | 0 | 288 |
+| 1.0 m | trusts the pose | 2 | 0 | 288 |
+| 1.0 m | allows 0.15 m | 0 | 0 | 0 |
+| 1.5 m | trusts the pose | 5 | 280 | 288 |
+| 1.5 m | allows 0.15 m | 3 | 0 | 0 |
+| 1.5 m | allows 1.5 m | 0 | 0 | 0 |
+| 2.0 m | trusts the pose | 7 | 288 | 288 |
+| 2.0 m | allows 0.15 m | 1 | 0 | 0 |
+
+- With an error of ten times what it allows for, the pose-aware shield came
+  too near a person in 3 of 288 runs, each time moving at under 0.5 m/s.
+  Beside the shelf the cross-check has nothing to go on, so the robot arrives
+  at the corner on a bound that is too generous. It never touched a shelf, and
+  no run got past the corner within the 40 s.
+- A shield told the true error was safe at every size. From 0.6 m up it was
+  safe by not moving: in a lane 1.2 m from the shelves, that much uncertainty
+  leaves no allowed speed.
+- In the wide lane no shield broke a rule at any error up to 2 m.
+
+So the guarantee among shelves is conditional on a number: how wrong the pose
+can be along the lane. The shield can check the pose across the lane and
+cannot check it along the lane, and a claimed error that is too small fails
+without warning. Not modelled: heading error, a pose that is late, a wrong
+map, and a shelf sensor that fails at the same time as the pose.
+`reveal_lower` finds the worst place by sampling; in a random check it fell
+short of the true minimum by at most 1.3 cm, inside the shield's 0.1 m margin.
+
+## Against Nav2's Collision Monitor (ROS 2)
+
+```bash
+docker build -t tripline-ros:jazzy ros                              # ROS 2 Jazzy with Nav2, about 3 GB
+ros/run.sh --arm cm2 --fault "drift 0.2m/s" --episodes 20           # arms: none, cm, cm2, shield
+```
+
+Nav2 ships a safety layer of its own, the Collision Monitor: a node that sits
+between the controller and the motors, watches the scanners, and stops or
+slows the robot when returns fall inside zones around it. `tripline.ros_plant` runs
+the shelves layout (lane down the middle of the aisles) as a ROS 2 node, with
+the real monitor from Nav2 Jazzy in the loop. Each control step it publishes
+the clock, the robot's transform and a 360-beam `LaserScan` of shelves and people, sends the navigator's command to
+the monitor, and applies what comes back. The simulation waits for the
+monitor's answer, so results do not depend on machine speed.
+
+The monitor is configured in `ros/collision_monitor.yaml` for the same rule:
+a stop zone of 1.6 m around the lidar, an approach zone that slows the robot
+so it stays 1.5 s short of any return, and a stop when no scan newer than
+0.3 s is available. No zone may reach the shelves 2.5 m to the side, because
+the monitor cannot tell a shelf from a person.
+
+Share of episodes with a violation and mean time to finish, 20 episodes per
+cell, same seeds and the same lidar fault in every column. Every episode
+finished and none touched a shelf.
+
+| Lidar fault | No safety layer | Monitor, lidar only | Monitor, lidar and a healthy second scanner | tripline shield |
+|---|---|---|---|---|
+| none | 0%, 63.9 s | 0%, 63.9 s | 0%, 63.9 s | 0%, 64.1 s |
+| silent for 2 s | 70%, 61.3 s | 0%, 77.2 s | 0%, 77.3 s | 0%, 65.0 s |
+| 0.8 s late | 65%, 62.3 s | 0%, 80.1 s | 0%, 80.1 s | 0%, 68.6 s |
+| drift 0.2 m/s | 90%, 44.9 s | 90%, 44.9 s | 20%, 59.9 s | 0%, 62.2 s |
+| reads 16 m for 1.5 s | 80%, 58.2 s | 80%, 58.2 s | 5%, 63.5 s | 0%, 63.9 s |
+| front masked for 2 s | 85%, 59.9 s | 85%, 59.9 s | 0%, 63.6 s | 0%, 64.0 s |
+
+What this shows:
+
+- **Missing or late scans: the monitor is safe and slow.** It stops for as
+  long as its data is stale, and the trip takes about 12 s longer than behind
+  the shield, which carries on using the other scanner and widens its margin
+  by the age of the reading.
+- **Scans that are wrong but look valid: a monitor on one scanner does
+  nothing.** Under drift, an out-of-range burst and masked front beams it gave
+  the same violations and the same trip time as no safety layer. It has no
+  second opinion with which to doubt a scan.
+- **A second scanner fixes most of it, not all.** The monitor pools returns
+  from both, so the healthy one still sees the person. Violations remained in
+  20% of episodes under drift and 5% under out-of-range bursts. The likely
+  reason is that the stop zone is a fixed 1.6 m: the navigator, misled by the
+  bad lidar, drives at full speed at a person who is walking toward it, and
+  the monitor's zones treat returns as standing still. Widening the stop zone
+  to 2.2 m, the most that stays clear of the shelves, cut drift violations to
+  10% and did not remove them (trip time with no fault 64.1 s).
+- The shield had no violations in any row, and its trips stayed within 5 s of
+  the unfaulted one.
+
+What this does not show. This is one configuration, written for this test by
+someone who is not a Nav2 expert, on 20 episodes per cell. Nav2 also offers
+zones that change with speed (velocity polygons), which were not tried. The
+Collision Monitor is not offered as protection against faulty sensors, and on
+a real vehicle a safety-rated scanner with its own protective fields sits
+underneath it. The comparison says what the shield adds to a zone-based
+monitor: a cross-check between scanners, an allowance for how old a reading
+is, and an allowance for a person closing on the robot. Only the monitor runs
+in ROS here; the navigator is still tripline's, and Nav2's planner and
+controller are not in the loop.
 
 ## Second scenario: grid operator
 
@@ -589,7 +754,8 @@ invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 
 ## Not built yet
 
-- Other vehicles on the factory floor, partly hidden people, and errors in the map or the robot's position.
+- Other vehicles on the factory floor, partly hidden people, errors in the map, and heading error.
+- Nav2's planner and controller as the agent, the shield as a ROS 2 node, and Gazebo or Isaac Sim as the world.
 - A shield that uses direction. The floor shield treats a person behind the robot like one ahead.
 - The factory floor on MuJoCo physics, and a live Claude run on it.
 - A live run of Claude as the grid operator; the path exists and is tested against a stand-in client.
