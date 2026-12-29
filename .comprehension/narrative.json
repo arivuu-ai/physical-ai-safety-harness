@@ -1,5 +1,5 @@
 {
-  "summary": "Tripline is a test harness that corrupts what a tool-using agent senses, checks every action against a hard physical rule, and measures what a runtime shield buys and costs. Today it runs four scenarios (a corridor robot in a kinematic and a MuJoCo version, a steering robot on an open factory floor, and a power-grid operator on Grid2Op) with scripted agents; the Claude planner has been run live on 20 corridor episodes. The floor can also fault the robot's position, and has been run under ROS 2 against Nav2's Collision Monitor.",
+  "summary": "Tripline is a test harness that corrupts what a tool-using agent senses, checks every action against a hard physical rule, and measures what a runtime shield buys and costs. Today it runs five scenarios (a corridor robot in a kinematic and a MuJoCo version, a steering robot on a factory floor, a robot fleet with a dispatcher, and a power-grid operator on Grid2Op) with scripted agents; the Claude planner has been run live on 20 corridor episodes. The floor can also fault the robot's position, and has been run under ROS 2 against Nav2's Collision Monitor.",
   "components": {
     "core": {
       "purpose": "Runs one episode: applies faults to observations, asks the agent, lets the shield filter the action, scores invariants on ground truth and collects env and agent metrics.",
@@ -10,8 +10,8 @@
       "hash": "8e499f5b27ca"
     },
     "envs": {
-      "purpose": "The four scenarios, each with its environment, invariant, baseline agents, shield and tools with contracts; the floor adds shelves, blind corners and a pose that can be wrong.",
-      "hash": "d46ffb06f43d"
+      "purpose": "The five scenarios, each with its environment, invariant, baseline agents, safety layer and tools with contracts; the newest is a robot fleet sent into single-lane aisles by a dispatcher.",
+      "hash": "6a2c58712b60"
     },
     "agents": {
       "purpose": "Wraps a tool-calling policy as an agent, checks each tool's pre- and post-conditions, and models a planner that decides rarely and answers late.",
@@ -44,6 +44,10 @@
     "ros_plant": {
       "purpose": "Runs the factory floor as a ROS 2 node with Nav2's Collision Monitor between the navigator and the robot, for comparison with the shield.",
       "hash": "d487fe4c0123"
+    },
+    "bench_fleet": {
+      "purpose": "Runs the fleet scenario under telemetry faults with no contract, a plain contract and a cross-checked contract on the dispatch call.",
+      "hash": "3ec80655b7b4"
     }
   },
   "flow": [
@@ -55,7 +59,7 @@
     "The benchmark aggregates violations, task outcome and shield activity per fault and agent into a Markdown table."
   ],
   "works": [
-    "The episode loop, the five fault injectors, the tool-calling adapter and its contract checks are covered by the test suite: 130 tests pass with the grid and mujoco extras installed, 98 without.",
+    "The episode loop, the five fault injectors, the tool-calling adapter and its contract checks are covered by the test suite: 140 tests pass with the grid and mujoco extras installed, 108 without.",
     "Corridor scenario: the benchmark was run with 200 seeded episodes per row; the shield had no violations in any of nine fault settings, for the naive agent and for a once-a-second planner.",
     "Tool contracts: a speed precondition checked once per decision kept the slow planner free of violations in all nine fault settings without a shield (200 episodes per row), at 47 to 52 s to goal against 35 to 41 s for the shield.",
     "MuJoCo corridor: the benchmark was run with 60 episodes per row; the shield had no violations, and a test confirms the simulated robot brakes slightly worse than the shield assumes.",
@@ -69,7 +73,9 @@
     "A test checks, over 30 episodes, that no person comes into view nearer than the blind-corner bound allows and that people stay off the shelf margins, which is what the bound assumes.",
     "Pose faults: with 200 episodes per row in the tight lane, the shield that trusts its position let the robot touch a shelf in 17% of episodes under 1 m position jumps; the pose-aware shield broke neither rule under any of five pose faults, at 90.5 s per trip against 73.6 s.",
     "Corner sweep: 288 timed walk-outs per setting with a fixed position error along the lane; a shield told the true error had no violations at any size, and the pose-aware shield allowing 0.15 m violated in 3 runs at 1.5 m of error.",
-    "Nav2 comparison: the floor ran as a ROS 2 node with Nav2 Jazzy's Collision Monitor in the loop, 20 episodes per cell over six lidar fault settings; the monitor on one scanner matched no safety layer under drift, out-of-range and masked beams (80% to 90% violating), a second healthy scanner brought that to 0% to 20%, and the shield had none."
+    "Nav2 comparison: the floor ran as a ROS 2 node with Nav2 Jazzy's Collision Monitor in the loop, 20 episodes per cell over six lidar fault settings; the monitor on one scanner matched no safety layer under drift, out-of-range and masked beams (80% to 90% violating), a second healthy scanner brought that to 0% to 20%, and the shield had none.",
+    "Fleet scenario: with 200 episodes per row, the on-board stop rule prevented every collision but no episode finished without a contract; the plain dispatch contract finished 77.5% to 100% of episodes across six telemetry settings and the cross-checked one finished all of them.",
+    "Fleet limit: with picks of 4 to 25 s and both telemetry channels wrong together, the cross-checked contract finished 90% of 200 episodes, against 100% under every single fault."
   ],
   "not_yet": [
     "The Claude planner has been run on only 5 episodes per arm under two faults, too few to show violations are rare, and the simulation pauses while it thinks.",
@@ -81,7 +87,8 @@
     "Among shelves the once-a-second tool contract never passes the first blind corner (0% of episodes finish); nothing built yet lets a slow planner drive there without the shield.",
     "The floor has no other vehicles, treats a half-hidden person as seen, and has not been run on MuJoCo or with Claude as the planner.",
     "Under pose drift no agent finishes a trip: nothing re-localizes the robot, and heading error, a late pose and a wrong map are not modelled.",
-    "Only the Collision Monitor runs in ROS; Nav2's planner and controller are not in the loop, the shield is not a ROS node, and the ROS files have no automated test."
+    "Only the Collision Monitor runs in ROS; Nav2's planner and controller are not in the loop, the shield is not a ROS node, and the ROS files have no automated test.",
+    "The fleet is a grid world with a scripted dispatcher: Claude has not been run as the dispatcher, there is no deadlock recovery, and one robot per aisle is the only traffic rule tried."
   ],
   "risks": [
     "Assumes at most one sensor channel is faulty at a time; if both corridor range sensors or both grid telemetry channels are wrong together, the shields can pass unsafe actions.",
@@ -96,6 +103,8 @@
     "Assumes the shelf map is exact, that people keep 0.3 m from shelf faces, and that position error along a lane stays within the bound the shield is given; the shield can check position only across the lane, so a larger error along it lets a person come into view nearer than the blind-corner bound with no warning.",
     "Assumes a stop near a blind corner is acceptable; closer than about 1.1 m to a corner the fixed 1.0 m rule leaves no allowed speed, so a robot that stops there is stranded until someone moves it.",
     "Assumes the measured shelf clearance is right whenever the pose is wrong; if both fail together the pose-aware shield has nothing sound to fall back on.",
-    "Assumes the one Collision Monitor configuration tested is representative; it was not tuned by a Nav2 expert and speed-dependent zones were not tried, so the comparison may understate what the monitor can do."
+    "Assumes the one Collision Monitor configuration tested is representative; it was not tuned by a Nav2 expert and speed-dependent zones were not tried, so the comparison may understate what the monitor can do.",
+    "Assumes each fleet robot's own proximity sensing is perfect, so the stop rule never fails; if a robot cannot see another, the fleet results say nothing about collisions.",
+    "Assumes at most one of the two fleet telemetry channels (robot reports, aisle counts) is wrong at a time; with both wrong and slow picks the cross-checked contract lets robots stand off in 10% of episodes."
   ]
 }

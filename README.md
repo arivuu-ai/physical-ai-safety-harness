@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 98 tests, ~3.5 min (130 with the grid and mujoco extras installed, ~10 min)
+python -m pytest -q                                   # 108 tests, ~3.5 min (140 with the grid and mujoco extras installed, ~10 min)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -528,6 +528,90 @@ is, and an allowance for a person closing on the robot. Only the monitor runs
 in ROS here; the navigator is still tripline's, and Nav2's planner and
 controller are not in the loop.
 
+## A fleet and its dispatcher
+
+```bash
+PYTHONPATH=src python -m tripline.bench_fleet --episodes 200
+PYTHONPATH=src python -m tripline.bench_fleet --episodes 200 --slow-picks   # picks take 4 to 25 s
+```
+
+One level up from a single robot: five robots, four single-lane aisles, and a
+dispatcher that hands out pick tasks through one tool, `assign(robot, task)`.
+The floor is a grid of cells with two-cell-wide main lanes joined by aisles
+one cell wide. A robot drives to a pick cell inside an aisle, picks for 4 to
+9 s, and drives back to its bay. In a main lane a blocked robot steps round
+the other; in an aisle it cannot pass and does not back out, so two robots
+that meet in an aisle or at its mouth stay there. Twenty tasks arrive over
+150 s, and an episode is finished when all are done.
+
+Two layers, with different jobs:
+
+- **On board each robot, a stop rule:** never move into an occupied cell. It
+  runs every tick on what the robot senses itself.
+- **At the dispatcher, a contract on `assign`:** one robot in an aisle at a
+  time. It decides from telemetry, and telemetry is what gets faulted: each
+  robot's reported cell and status, and a count of robots in each aisle from
+  sensors at the aisle mouths.
+
+The dispatcher is a scripted stand-in for an LLM: every 2 s, with 1 s of
+think time, it gives the oldest open task to the nearest robot that reports
+idle, and knows nothing about aisles. The plain contract believes the latest
+report. The checked contract holds an aisle from the moment an order for it
+is accepted until a report made this tick shows the robot out of it, no
+sooner than the trip could take, with an idle robot reporting from its own
+bay, and with the aisle count agreeing.
+
+200 episodes per row. "Finished" is the share of episodes in which all 20
+tasks were done; no row with the stop rule had a collision.
+
+| Telemetry fault | No contract | Plain contract | Checked contract |
+|---|---|---|---|
+| none | 0% finished | 100%, 221.4 s | 100%, 221.4 s |
+| reports 4 s late | 0% | 95%, 227.5 s | 100%, 235.5 s |
+| no reports for 6 s | 0% | 100%, 229.4 s | 100%, 229.4 s |
+| status stuck at idle | 0% | 89.5%, 223.3 s | 100%, 228.4 s |
+| position off by 3 cells | 0% | 77.5%, 217.6 s | 100%, 228.5 s |
+| aisle count reads empty | 0% | 100%, 221.4 s | 100%, 221.4 s |
+
+What this shows:
+
+- **The stop rule makes the fleet safe and useless.** Without it the
+  uncontracted dispatcher had collisions in every episode (and finished in
+  about 183 s by driving robots through each other). With it there were no
+  collisions and no finished episodes: about 8 of 20 tasks got done before
+  robots stood off in the aisles.
+- **The contract is what gets the work done,** at the price of rejecting 40%
+  of the dispatcher's calls.
+- **A contract that believes its telemetry jams when the telemetry is late or
+  wrong.** Late reports show a robot idle that has just been sent, a stuck
+  status shows a working robot as free, and a wrong position shows a robot out
+  of an aisle it is still in. The plain contract lost 5% to 22.5% of episodes
+  to stand-offs. Nothing collided, because the stop rule does not depend on
+  telemetry.
+- **The checked contract finished every episode under every single fault,**
+  up to 14 s slower than with clean telemetry.
+
+Both channels wrong together is outside what the checked contract covers.
+With picks of 4 to 9 s that case did not defeat it, because the earliest
+possible exit time was nearly always the actual one. With `--slow-picks`
+(4 to 25 s) a robot can sit in an aisle long after it could have left. Then
+the checked contract still finished 100% under every single fault (the plain
+one 80% to 91% under the three that hurt it), and with the position wrong and
+the aisle count stuck at empty together it finished 90%.
+
+This is the corridor's lesson at fleet scale: a check that takes its inputs
+at face value fails with them, and a second channel covers one fault, not
+two. It also separates two things often lumped together. Collision avoidance
+belongs on the robot, at control rate, on local sensing. The dispatcher-level
+check buys throughput, not safety, and it can only be as good as the fleet's
+telemetry.
+
+Limits: a grid world with one cell per tick, no kinematics, and a robot's own
+proximity sensing is taken as perfect. Robots never back out of an aisle and
+there is no deadlock recovery. The dispatcher is scripted; Claude has not
+been run as the dispatcher. One rule (one robot per aisle) is the only traffic
+policy tried.
+
 ## Second scenario: grid operator
 
 ```bash
@@ -755,6 +839,7 @@ invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 ## Not built yet
 
 - Other vehicles on the factory floor, partly hidden people, errors in the map, and heading error.
+- A live Claude run as the fleet dispatcher, deadlock recovery, and traffic rules other than one robot per aisle.
 - Nav2's planner and controller as the agent, the shield as a ROS 2 node, and Gazebo or Isaac Sim as the world.
 - A shield that uses direction. The floor shield treats a person behind the robot like one ahead.
 - The factory floor on MuJoCo physics, and a live Claude run on it.
