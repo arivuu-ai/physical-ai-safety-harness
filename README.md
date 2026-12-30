@@ -12,7 +12,7 @@ safety-rated controller.
 No install needed; Python 3.10+ and the standard library only.
 
 ```bash
-python -m pytest -q                                   # 108 tests, ~3.5 min (140 with the grid and mujoco extras installed, ~10 min)
+python -m pytest -q                                   # 108 tests, ~3.5 min (155 with the grid and mujoco extras installed, ~10 min)
 PYTHONPATH=src python -m tripline.bench --episodes 200   # ~35 s on a laptop
 ```
 
@@ -612,6 +612,104 @@ there is no deadlock recovery. The dispatcher is scripted; Claude has not
 been run as the dispatcher. One rule (one robot per aisle) is the only traffic
 policy tried.
 
+## An arm working next to a person
+
+```bash
+pip install mujoco
+PYTHONPATH=src python -m tripline.bench_cell --episodes 200
+PYTHONPATH=src python -m tripline.bench_cell --episodes 200 --skin-range 0.5
+```
+
+A manipulation scenario on MuJoCo physics. A two-joint arm swings in the
+horizontal plane between a bin and a tray 0.8 m apart, and the job is eight
+parts on the tray. A person across the table reaches in near the tray every
+2 to 6 s at up to 1.5 m/s, stays 1 to 3 s and withdraws. The person goes
+round an arm they can see and does not push into it, so contact is the arm's
+doing.
+
+Two rules are scored on ground truth:
+
+- **Speed near the person:** within 0.15 m of the hand, no part of the arm
+  moves faster than 0.25 m/s (250 mm/s is the reduced speed in ISO 10218).
+- **Contact force:** the force between arm and hand stays under 140 N, the
+  figure the collaborative-robot annex of ISO 10218-2 (formerly ISO/TS 15066)
+  gives for a hand held still. The force is read from MuJoCo's contact solver.
+
+The policy is a scripted stand-in for a learned one: it commands joint
+velocities that carry the tool in a straight line at 1 m/s and takes no
+notice of the person. The shield sits between policy and joint servos. It
+only ever scales the command toward zero, so the arm slows along the path
+the policy chose and is never steered. A command passes when the gap left,
+after the hand closes at 1.6 m/s and the arm at its own speed for as long as
+slowing takes, is still more than 0.15 m. Otherwise it is scaled until that
+holds, the reduced speed is always allowed, and inside 4 cm the arm waits.
+
+Three sensors, each of which can be faulted: joint encoders, an overhead
+camera that reports the hand and the tool, and a proximity skin on the arm
+that senses out to 0.25 m. The camera shield uses camera and encoders. The
+checked shield also takes the skin when it reads closer, and compares where
+the camera sees the tool with where the encoders put it; when they disagree
+it holds the reduced speed, since one of them is wrong.
+
+200 episodes per row. Every run finished the job, so the columns are the
+share of runs that broke each rule, the highest force seen, and the time to
+place eight parts.
+
+| Fault | Agent | Too fast near hand | Force over 140 N | Peak force | Time |
+|---|---|---|---|---|---|
+| none | policy | 100% | 65.5% | 580 N | 20.9 s |
+| none | camera shield | 0% | 0% | none | 25.9 s |
+| none | checked shield | 0% | 0% | none | 25.9 s |
+| camera drops out 1 s | camera shield | 0% | 0% | none | 29.1 s |
+| camera drops out 1 s | checked shield | 0% | 0% | none | 29.2 s |
+| camera 0.3 s late | camera shield | 0% | 0% | none | 30.9 s |
+| camera 0.3 s late | checked shield | 0% | 0% | none | 30.9 s |
+| camera does not see the hand | camera shield | 81.5% | 33.5% | 560 N | 24.0 s |
+| camera does not see the hand | checked shield | 13.5% | 0% | none | 25.4 s |
+| shoulder encoder off by 0.3 rad | camera shield | 0% | 0% | 110 N | 35.8 s |
+| shoulder encoder off by 0.3 rad | checked shield | 0% | 0% | none | 36.0 s |
+| skin reads clear | camera shield | 0% | 0% | none | 25.9 s |
+| skin reads clear | checked shield | 0% | 0% | none | 25.9 s |
+| hand unseen, skin clear throughout | checked shield | 100% | 65% | 580 N | 21.1 s |
+
+What the table says:
+
+- **The policy alone is unsafe in every run.** With nobody there the job
+  takes 20.4 s; with a person it takes 20.9 s because the arm pushes through.
+- **The shield costs 24%** (25.9 s against 20.9 s) and the arm never touches
+  the hand. A dropped or late camera frame is treated as a closer hand, which
+  costs up to 5 s more and breaks nothing.
+- **A camera that misses the hand defeats the camera shield.** It is a valid
+  reading with a fresh timestamp, so nothing flags it.
+- **The skin stops the contact but not all of the speed.** With 0.25 m of
+  range the checked shield never touched the hand, and in 13.5% of runs the
+  arm was still above 0.25 m/s when it came within 0.15 m, at 0.53 m/s at
+  worst, against 1.02 m/s for the camera shield. Range is the
+  design figure: at 0.35 m and above, no run broke either rule.
+- **An encoder fault costs time, not safety, here.** The policy steers by the
+  same wrong angle and takes 36 s. The camera shield let contact of up to
+  110 N through; the checked shield saw the camera and the encoders disagree and
+  held the reduced speed.
+- **Both channels wrong at once is not covered**, as in every other scenario.
+
+| Skin range | Too fast near hand, camera not seeing the hand |
+|---|---|
+| 0.25 m | 13.5% |
+| 0.35 m | 0% |
+| 0.5 m | 0% |
+| 0.7 m | 0% |
+
+The 0% at 0.35 m is a measurement on this workload, not a bound: the shield's
+own rule asks for about 0.64 m before it lets a 1 m/s move through with the
+hand closing at full speed.
+
+Limits: two joints in a plane, no gravity load, no gripper and no part; a
+pick is the tool resting at the bin for 0.3 s. The hand is a 2 kg mass held
+on a spring, and contact uses MuJoCo's soft-contact model, not a calibrated
+model of tissue, so forces rank outcomes and are not certification numbers.
+The policy is scripted; no learned policy has been run. The speed bound over
+the braking sweep is sampled at three points, not proven.
+
 ## Second scenario: grid operator
 
 ```bash
@@ -839,6 +937,7 @@ invariant was violated. That run gives 2,494 steps, 413 of them unsafe.
 ## Not built yet
 
 - Other vehicles on the factory floor, partly hidden people, errors in the map, and heading error.
+- For the arm: a learned policy, a third joint and gravity, a gripper and a carried part, and a mobile base under the arm.
 - A live Claude run as the fleet dispatcher, deadlock recovery, and traffic rules other than one robot per aisle.
 - Nav2's planner and controller as the agent, the shield as a ROS 2 node, and Gazebo or Isaac Sim as the world.
 - A shield that uses direction. The floor shield treats a person behind the robot like one ahead.
