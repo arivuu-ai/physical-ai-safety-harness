@@ -13,6 +13,7 @@
 ## What exists now
 
 <!-- synth:exists -->
+Tripline runs a simulated agent through an episode while corrupting what it senses, lets an optional shield replace unsafe actions, and scores hard safety rules against the true state. Everything goes through `tripline.core:run_episode`. Six scenarios exist under `tripline.envs`: a corridor robot (`corridor`), the same robot on MuJoCo physics (`corridor_mujoco`), a steering robot on a factory floor with shelves (`floor`), a robot fleet with a dispatcher (`fleet`), an arm working next to a person on MuJoCo (`cell`), and a power-grid operator on Grid2Op (`grid`). Each has a benchmark entry point that prints a table of violations and task cost per fault and agent: `bench:main`, `bench_mujoco`, `bench_floor`, `bench_fleet`, `bench_cell` and `bench_grid`. `tripline.agents` wraps a tool-calling policy, scripted or Claude through `tripline.llm:main`, with pre- and post-conditions on each call. `tripline.ros_plant:main` runs the factory floor as a ROS 2 node with Nav2's Collision Monitor in the loop, and `tripline.trace:main` exports labelled steps.
 <!-- /synth -->
 
 - `tripline` (0 functions) — no docstring
@@ -39,6 +40,7 @@
 ## What changed since `rev2`
 
 <!-- synth:changed -->
+At rev2 the harness had one robot on a line and a grid operator, each protected by a shield that filters every action. Since then it has gained a second kind of check and three new kinds of world. Tool calls now carry contracts: a precondition that can repair or reject a call once per decision, and a postcondition that checks the result, which is why `ToolAgent.act` grew and why agents now report how many calls were rejected. The robot left the line for a 2-D floor with sector scanners, then shelves that hide people, then a position estimate that can itself be faulted, with a shield that checks its pose against a measured shelf distance. The fleet scenario moved the contract idea up a level, to a dispatcher whose inputs are the robots' own reports, and separated collision safety (on the robot) from throughput (at the dispatcher). The work cell added manipulation: two invariants at once, contact force read from physics, and a shield that only scales the policy's command. The floor was also run outside the harness's own loop, under ROS 2 against Nav2's Collision Monitor, which brought in the ROS message packages as optional dependencies. The fault set gained a fixed offset, and faults can now hit chosen elements of a scan, a pose or a telemetry vector.
 <!-- /synth -->
 
 **Added (170)**
@@ -142,6 +144,7 @@
 ## What this quietly relies on
 
 <!-- synth:assumes -->
+Every shield and checked contract assumes at most one of its input channels is wrong at a time; each scenario has a benchmark row with two wrong together, and in those rows the safety layer fails. The simulated people are assumed to behave within stated bounds that nothing outside the simulator checks: walking at most 1.5 m/s, keeping 0.3 m from shelf faces, a hand closing at no more than 1.6 m/s, and a person going round an arm they can see. The floor shield assumes the shelf map is exact and that position error along a lane stays within the bound it is given, which it cannot observe. The fleet results assume each robot's own proximity sensing is perfect. The work-cell forces come from MuJoCo's soft contact and a 2 kg hand on a spring, and the speed bound over the arm's braking sweep is sampled at three points, so neither is a proof. `GridEnv._parse` swallows a malformed action and treats it as wait, so a planner emitting bad tool calls looks idle in the grid results. The benchmark entry points, `ros_plant` and the live Claude path are run by hand and have no automated test; `llm:read_key` trusts a key file whose permission bits deny other users and checks nothing else about it. The ROS comparison depends on an external container image and one Collision Monitor configuration. Much of the state in the environments, agents and shields is mutated per step and reset per episode, so reusing one across processes or interleaved episodes is assumed not to happen.
 <!-- /synth -->
 
 **Touches the outside world (I/O)**
